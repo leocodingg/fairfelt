@@ -372,6 +372,160 @@ test('username and password accounts: create, sign in anywhere, wrong password, 
   await srv.close();
 });
 
+/** Heads-up bots bust each other faster than their own rebuy logic notices: keep everyone in chips. */
+const keepFed = (t, bots, amount) => setInterval(() => {
+  for (const x of bots) { const i = t.seatOf(x.uid), st = t.seats[i]; if (st && st.stack === 0 && !st.pending && !t.inHand(i)) x.send({ t: 'chips', amount }); }
+}, 40).unref();
+
+test('for the record or just for fun: everyone must agree, and only counted hands reach lifetime stats', async () => {
+  const srv = await boot({ ALLOW_GUESTS: 'true' });
+  const [a, b, c] = await Promise.all(['Ann', 'Bob', 'Cat'].map(async (n) => { const x = new Bot(srv, n); await x.login(); return x; }));
+  const tid = (await a.api('/api/tables', { settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 5000, decisionTime: 5, showdownTime: 2, approval: false, rit: 'no' } })).body.id;
+  const t = srv.app.tables.get(tid), users = srv.app.db.users;
+  for (const x of [a, b, c]) await x.connect(tid);
+  await until(() => a.state && b.state && c.state);
+  assert.equal(a.state.table.ranked, true, 'a new table counts by default');
+  a.send({ t: 'seat', seat: 0, amount: 500 }); b.send({ t: 'seat', seat: 1, amount: 500 });
+  await until(() => a.seat >= 0 && b.seat >= 0);
+  // lifetime result of one player = cash-outs - buy-ins + chips on counted tables
+  const net = (x) => { const st = users[x.uid].stats, i = t.seatOf(x.uid); return st.cashOut - st.buyIn + (t.ranked && i >= 0 ? t.cu(t.seats[i].stack) : 0); };
+  const feeder = keepFed(t, [a, b, c], 500);
+  const quiet = () => until(() => !t.hand && !t.pending, 20000, 'between hands');
+  const stop = async () => { a.send({ t: 'host', a: 'pause' }); await quiet(); };
+  const played = () => t.ledger[a.uid].hands;
+  const go = (n) => { const from = played(); a.send({ t: 'host', a: 'resume' }); return until(() => played() >= from + n, 30000, n + ' more hands'); };
+
+  a.send({ t: 'host', a: 'start' });
+  await until(() => users[a.uid].stats.hands >= 6, 30000, 'six counted hands'); // finished hands: a sealed deck is dropped if the host pauses first
+  await stop();
+  const counted = { a: net(a), b: net(b), hands: users[a.uid].stats.hands };
+  assert.ok(counted.hands >= 6);
+  assert.equal(counted.a + counted.b, 0, 'counted results are zero-sum');
+  assert.equal(counted.a, t.cu(t.ledger[a.uid].rk), 'lifetime result equals the counted hands');
+  const h2h = JSON.stringify(srv.app.db.h2h);
+
+  // someone watching from the rail cannot change it
+  c.send({ t: 'mode', want: false });
+  await until(() => c.errors.length > 0, 2000, 'railbird refused');
+  // Ann asks, Bob says no: nothing changes
+  a.send({ t: 'mode', want: false });
+  await until(() => b.state.table.modeVote, 2000, 'vote shown');
+  assert.equal(b.state.table.modeVote.v[b.uid], null);
+  b.send({ t: 'modeVote', yes: false });
+  await until(() => !a.state.table.modeVote, 2000, 'vote over');
+  assert.equal(t.ranked, true);
+  // Ann asks again, Bob agrees
+  a.send({ t: 'mode', want: false });
+  await until(() => b.state.table.modeVote, 2000, 'second vote');
+  b.send({ t: 'modeVote', yes: true });
+  await until(() => a.state.table.ranked === false, 2000, 'now just for fun');
+  assert.equal(net(a), counted.a, 'switching does not move anyone\'s record');
+  assert.equal(net(b), counted.b);
+
+  await go(6);
+  await stop();
+  assert.equal(users[a.uid].stats.hands, counted.hands, 'hands played for fun are not counted');
+  assert.equal(net(a), counted.a, 'money won for fun is not counted');
+  assert.equal(JSON.stringify(srv.app.db.h2h), h2h, 'head-to-head is untouched by fun hands');
+  // a third player sits down for fun: no lifetime buy-in
+  c.send({ t: 'seat', seat: 2, amount: 300 });
+  await until(() => c.seat >= 0);
+  assert.equal(users[c.uid].stats.buyIn, 0);
+
+  // back on the record needs all three; agreed in the middle of a hand, it applies at the next one
+  a.send({ t: 'host', a: 'resume' });
+  await until(() => t.hand && t.hand.stage !== 'done', 10000, 'a hand in progress');
+  b.send({ t: 'mode', want: true });
+  await until(() => a.state.table.modeVote && c.state.table.modeVote, 2000, 'third vote');
+  a.send({ t: 'modeVote', yes: true });
+  await sleep(50);
+  assert.equal(t.ranked, false, 'still waiting for Cat');
+  c.send({ t: 'modeVote', yes: true });
+  await until(() => t.ranked === true, 20000, 'counting again');
+  await stop();
+  assert.equal(net(a) + net(b) + net(c), 0, 'lifetime results stay zero-sum after switching back');
+  const before = users[c.uid].stats.hands;
+  await go(4);
+  await stop();
+  assert.ok(users[c.uid].stats.hands > before, 'counted hands are being recorded again');
+  assert.equal(net(a) + net(b) + net(c), 0);
+  assert.equal(net(c), t.cu(t.ledger[c.uid].rk), 'Cat\'s record holds only the counted hands');
+
+  // end the night: the session is filed as partly counted, and lifetime results match the counted hands only
+  const rk = Object.fromEntries([a, b, c].map((x) => [x.uid, t.cu(t.ledger[x.uid].rk)]));
+  a.send({ t: 'host', a: 'end' });
+  await until(() => srv.app.db.sessions.length === 1, 10000, 'session filed');
+  const sess = srv.app.db.sessions[0];
+  assert.equal(sess.counted, 'some');
+  for (const x of [a, b, c]) {
+    const st = users[x.uid].stats;
+    assert.equal(st.cashOut - st.buyIn, rk[x.uid]);
+    assert.equal(st.sessions, 1);
+    assert.equal(sess.players.find((p) => p.uid === x.uid).rnet, rk[x.uid]);
+  }
+  assert.equal(sess.players.reduce((s2, p) => s2 + p.net, 0), 0, 'the whole night is zero-sum too');
+
+  // profile: Ann sees her own record against Bob and the night they shared, nothing about Bob's lifetime numbers
+  const prof = (await a.api('/api/vs/' + b.uid)).body;
+  assert.equal(prof.name, 'Bob');
+  assert.ok(prof.vs.hands > 0);
+  assert.equal(prof.nights.length, 1);
+  assert.equal(prof.nights[0].counted, 'some');
+  assert.equal(prof.stats, undefined);
+  const mirror = (await b.api('/api/vs/' + a.uid)).body;
+  assert.equal(mirror.vs.net, -prof.vs.net);
+
+  // an empty table: the host flips it alone
+  a.send({ t: 'mode', want: false });
+  await until(() => a.state.table.ranked === false, 2000, 'host switched an empty table');
+  clearInterval(feeder);
+  for (const x of [a, b, c]) x.ws.terminate();
+  await srv.close();
+});
+
+test('resetting stats: your own, or everyone as the admin, even with chips on a table', async () => {
+  const srv = await boot();
+  const mk = async (name) => { const x = new Bot(srv, name); x.token = (await x.api('/api/auth/register', { username: name, password: 'hunter22' })).body.token; x.uid = readToken(srv.secret, x.token); return x; };
+  const a = await mk('ann'), b = await mk('bob');
+  const tid = (await a.api('/api/tables', { settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 5000, decisionTime: 5, showdownTime: 2, approval: false, rit: 'no' } })).body.id;
+  const t = srv.app.tables.get(tid), users = srv.app.db.users;
+  await a.connect(tid); await b.connect(tid);
+  await until(() => a.state && b.state);
+  a.send({ t: 'seat', seat: 0, amount: 500 }); b.send({ t: 'seat', seat: 1, amount: 500 });
+  await until(() => a.seat >= 0 && b.seat >= 0);
+  const feeder = keepFed(t, [a, b], 500);
+  a.send({ t: 'host', a: 'start' });
+  await until(() => users[a.uid].stats.hands >= 5, 30000, 'five hands');
+  clearInterval(feeder);
+  a.send({ t: 'host', a: 'pause' });
+  await until(() => !t.hand && !t.pending, 20000, 'between hands');
+  assert.ok(users[a.uid].stats.hands >= 5);
+  assert.ok(Object.keys(srv.app.db.h2h).length === 1);
+
+  // Bob resets himself while still seated: his numbers and the shared record go, Ann's lifetime stays
+  const annHands = users[a.uid].stats.hands;
+  assert.equal((await b.api('/api/stats/reset', {})).status, 200);
+  assert.equal(users[b.uid].stats.hands, 0);
+  assert.equal(Object.keys(srv.app.db.h2h).length, 0);
+  assert.equal(users[a.uid].stats.hands, annHands);
+  const stackB = t.seats[1].stack;
+  assert.equal(users[b.uid].stats.buyIn, t.cu(stackB), 'chips on the table re-enter the fresh record');
+  assert.equal((await b.api('/api/home')).body.me.stats.cashOut - users[b.uid].stats.buyIn + (await b.api('/api/home')).body.me.inPlay, 0, 'Bob is back at exactly zero');
+
+  // only the admin (the first account) can reset everyone
+  assert.equal((await b.api('/api/admin/wipe', {})).status, 403);
+  a.send({ t: 'host', a: 'end' });
+  await until(() => srv.app.db.sessions.length === 1, 10000, 'session filed');
+  assert.equal(users[b.uid].stats.cashOut - users[b.uid].stats.buyIn, 0, 'no hands after the reset, so still zero after cashing out');
+  assert.equal((await a.api('/api/admin/wipe', {})).status, 200);
+  assert.equal(srv.app.db.sessions.length, 0);
+  for (const x of [a, b]) { const st = users[x.uid].stats; assert.deepEqual([st.hands, st.buyIn, st.cashOut, st.sessions], [0, 0, 0, 0]); }
+  const home = (await a.api('/api/home')).body;
+  assert.equal(home.board.every((r) => r.vs.hands === 0), true);
+  a.ws.terminate(); b.ws.terminate();
+  await srv.close();
+});
+
 test('guests are off unless the server opts in', async () => {
   const srv = await boot({});
   const r = await fetch(srv.base + '/api/auth/guest', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"name":"x"}' });

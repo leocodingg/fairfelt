@@ -72,13 +72,37 @@ export async function createApp(env = process.env, opts = {}) {
     return mine ? { net: r.net, hands: r.hands, w: r.w, l: r.l } : { net: -r.net, hands: r.hands, w: r.l, l: r.w };
   }
 
+  /**
+   * Wipe lifetime numbers and head-to-head records, for some players or (ids = null) for everyone.
+   * Chips sitting on a counted table re-enter the fresh record as a buy-in, so the next cash-out is not phantom profit.
+   */
+  function resetStats(ids) {
+    const hit = (uid) => !ids || ids.has(uid);
+    for (const u of Object.values(db.users)) if (hit(u.id)) u.stats = newStats();
+    for (const k of Object.keys(db.h2h || {})) { const [a, b] = k.split('|'); if (hit(a) || hit(b)) delete db.h2h[k]; }
+    for (const t of app.tables.values()) {
+      for (const [uid, L] of Object.entries(t.ledger)) if (hit(uid)) { L.rk = 0; L.rh = 0; }
+      if (t.ranked) for (const s of t.seats) if (s && hit(s.uid) && db.users[s.uid]) db.users[s.uid].stats.buyIn += t.cu(s.stack);
+      db.tables[t.id] = t.snapshot();
+    }
+    if (!ids) db.sessions = [];
+    store.save();
+  }
+
+  /** What one player sees on another player's profile: who they are, and only the viewer's own record against them. */
+  function profile(me, other) {
+    const nights = db.sessions.filter((s) => s.players.some((p) => p.uid === me.id) && s.players.some((p) => p.uid === other.id)).slice(-8).reverse()
+      .map((s) => ({ id: s.id, name: s.name, end: s.end, counted: s.counted || 'all', me: s.players.find((p) => p.uid === me.id).net, them: s.players.find((p) => p.uid === other.id).net }));
+    return { id: other.id, name: other.name, username: other.username || null, pic: other.pic, since: other.created, self: me.id === other.id, vs: versus(me.id, other.id), nights };
+  }
+
   /** Everything the lobby shows for one user. "Friends" = anyone who has opened one of your tables. */
   function home(user) {
     const mine = [...app.tables.values()].filter((t) => t.members[user.id] || t.ownerUid === user.id);
     const friends = new Set([user.id]);
     for (const t of mine) for (const uid of Object.keys(t.members)) friends.add(uid);
     const inPlay = {};
-    for (const t of app.tables.values()) for (const s of t.seats) if (s) inPlay[s.uid] = (inPlay[s.uid] || 0) + t.cu(s.stack);
+    for (const t of app.tables.values()) if (t.ranked) for (const s of t.seats) if (s) inPlay[s.uid] = (inPlay[s.uid] || 0) + t.cu(s.stack);
     const row = (u) => ({ id: u.id, name: u.name, username: u.username || null, admin: isAdmin(u), pic: u.pic, guest: u.guest, stats: u.stats, inPlay: inPlay[u.id] || 0 });
     // Other people's lifetime numbers stay private: for each of them you get only your own record against them.
     const rival = (u) => ({ id: u.id, name: u.name, pic: u.pic, vs: versus(user.id, u.id) });
@@ -175,13 +199,13 @@ export async function createApp(env = process.env, opts = {}) {
       if (vs) {
         const other = db.users[vs[1]];
         if (!other) return send(404, { error: 'Player not found.' });
-        return send(200, { id: other.id, name: other.name, pic: other.pic, vs: versus(user.id, other.id) });
+        return send(200, profile(user, other));
       }
 
       if (p === '/api/tables' && req.method === 'POST') {
         const body = await readBody(req);
         const id = crypto.randomBytes(8).toString('base64url').replace(/[-_]/g, 'x').slice(0, 10);
-        const t = new Table(app, { id, name: cleanName(body.name) || `${user.name}'s table`, ownerUid: user.id, settings: sanitize(body.settings || {}), members: { [user.id]: Date.now() } });
+        const t = new Table(app, { id, name: cleanName(body.name) || `${user.name}'s table`, ownerUid: user.id, ranked: body.ranked !== false, settings: sanitize(body.settings || {}), members: { [user.id]: Date.now() } });
         app.tables.set(id, t);
         t.persist();
         return send(200, { id });
@@ -218,6 +242,17 @@ export async function createApp(env = process.env, opts = {}) {
         target.pw = hashPw(body.password);
         misses.delete(target.username.toLowerCase());
         store.save();
+        return send(200, { ok: true });
+      }
+
+      // Start your own record over. Head-to-head is shared, so your friends' records against you go too.
+      if (p === '/api/stats/reset' && req.method === 'POST') {
+        resetStats(new Set([user.id]));
+        return send(200, { ok: true });
+      }
+      if (p === '/api/admin/wipe' && req.method === 'POST') {
+        if (!isAdmin(user)) return send(403, { error: 'Only the admin account can reset everyone.' });
+        resetStats(null);
         return send(200, { ok: true });
       }
 

@@ -131,7 +131,7 @@ body.two-color .card.s-d { color: #d2314b; } body.two-color .card.s-c { color: #
 .field { display: grid; gap: 5px; min-width: 0; }
 .field > label, .field > span { font-size: 12.5px; color: var(--mute); }
 .field small { color: var(--mute); font-size: 12px; }
-input[type=text], input[type=number], select, .chat input { width: 100%; background: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; min-height: 40px; }
+input[type=text], input[type=password], input[type=number], select, .chat input { width: 100%; background: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; min-height: 40px; }
 input:disabled, select:disabled { opacity: .6; }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
@@ -337,4 +337,27 @@ input:disabled, select:disabled { opacity: .6; }
   .sheet { padding: 16px; }
   .ab { min-height: 50px; }
   .hud.acting .seatctl { display: none; }
+}
+
+/* for the record / just for fun */
+.mode { font: 700 11.5px var(--f-body); letter-spacing: .04em; text-transform: uppercase; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--ink-3); white-space: nowrap; cursor: pointer; }
+.mode.on { color: var(--brass); border-color: rgba(226,184,92,.5); }
+.mode.off { color: var(--mute); border-style: dashed; }
+.mode:hover { border-color: #8a80a6; }
+.stag { display: inline-block; margin-left: 8px; font: 600 11px var(--f-body); padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--mute); }
+.stag.fun { border-style: dashed; }
+/* profiles */
+.who-link { display: inline-flex; align-items: center; gap: 8px; background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+.who-link:hover, .feed b.who:hover { text-decoration: underline; text-underline-offset: 3px; }
+.who-link .avatar { width: 22px; height: 22px; font-size: 11px; }
+.feed b.who, b.who { cursor: pointer; }
+button.pill { border: 0; cursor: pointer; }
+button.pill:hover { outline: 1px solid var(--line); }
+.prof { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
+.prof .avatar { width: 46px; height: 46px; font-size: 20px; }
+.prof .pn { font: 700 18px var(--f-display); }
+.prof .ps { font-size: 12.5px; color: var(--mute); }
+@media (max-width: 760px) {
+  /* no room in the phone header: the chip sits just under it, top right of the felt */
+  #modeBtn { position: fixed; top: 58px; right: 10px; z-index: 19; }
 }

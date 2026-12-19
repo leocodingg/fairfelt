@@ -296,7 +296,7 @@ function renderHome(main, d) {
     const stakes = t.cents ? `$${(t.sb / 100).toFixed(2)}/$${(t.bb / 100).toFixed(2)}` : `${t.sb}/${t.bb}`;
     tables.append(el('a', { class: 'trow', href: '/t/' + t.id, 'data-link': true },
       el('span', { class: 'tn' }, t.name),
-      el('span', { class: 'ts num' }, `${t.variant === 'plo' ? 'PLO' : 'NLH'} ${stakes}`),
+      el('span', { class: 'ts num' }, `${t.variant === 'plo' ? 'PLO' : 'NLH'} ${stakes}${t.ranked === false ? ' · for fun' : ''}`),
       el('span', { class: 'ts' }, `${t.seated} of ${t.maxSeats} seated${t.owner === me.id ? ' · you host' : t.ownerName ? ' · hosted by ' + t.ownerName : ''}`),
       el('span', { class: 'ts ' + (t.running ? 'live' : '') }, t.running ? 'Playing now' : t.online ? `${t.online} here` : '')));
   }
@@ -311,18 +311,19 @@ function renderHome(main, d) {
   else board.append(el('div', { class: 'scroll-x' }, el('table', { class: 'tbl' },
     el('thead', {}, el('tr', {}, ['Against', 'You are', 'Hands won–lost', 'Hands together'].map((x) => el('th', {}, x)))),
     el('tbody', {}, rows.map((u) => el('tr', {},
-      el('td', {}, u.name),
+      el('td', {}, el('button', { class: 'who-link', type: 'button', onclick: () => profileModal(u.id, u.name) }, avatar(u), u.name)),
       el('td', { class: u.vs.net < 0 ? 'neg' : u.vs.net > 0 ? 'pos' : '' }, life(u.vs.net, true)),
       el('td', {}, `${u.vs.w}–${u.vs.l}`),
       el('td', {}, u.vs.hands.toLocaleString())))))),
-  el('p', { class: 'muted', style: 'margin:10px 0 0;font-size:12.5px' }, 'Private: each record is visible only to you and that player.'));
+  el('p', { class: 'muted', style: 'margin:10px 0 0;font-size:12.5px' }, 'Tap a name for their profile. Private: each record is visible only to you and that player. Hands played just for fun are not counted.'));
 
   const sessions = el('section', { class: 'panel' }, el('h2', {}, 'Recent sessions'));
   if (!d.sessions.length) sessions.append(el('p', { class: 'empty' }, 'When the host ends a session, the results are filed here.'));
   for (const s of d.sessions) {
     sessions.append(el('div', { class: 'sess' },
-      el('div', { class: 'when' }, `${new Date(s.end).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} · ${s.name}`),
-      el('div', { class: 'pills' }, [...s.players].sort((a, b) => b.net - a.net).map((p) => el('span', { class: 'pill ' + (p.net < 0 ? 'neg' : p.net > 0 ? 'pos' : '') }, el('i', {}, p.name), life(p.net, true))))));
+      el('div', { class: 'when' }, `${new Date(s.end).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} · ${s.name}`,
+        s.counted === 'none' ? el('span', { class: 'stag fun' }, 'just for fun') : s.counted === 'some' ? el('span', { class: 'stag' }, 'partly counted') : null),
+      el('div', { class: 'pills' }, [...s.players].sort((a, b) => b.net - a.net).map((p) => el(p.uid === me.id ? 'span' : 'button', { class: 'pill ' + (p.net < 0 ? 'neg' : p.net > 0 ? 'pos' : ''), ...(p.uid === me.id ? {} : { type: 'button', onclick: () => profileModal(p.uid, p.name) }) }, el('i', {}, p.name), life(p.net, true))))));
   }
 
   // Deck audit: every card that has left a deck on this server.
@@ -380,7 +381,22 @@ function accountModal(me) {
         try { await api('/api/admin/reset', { username: who.value, password: pw.value }); who.value = ''; pw.value = ''; toast('Password reset.'); } catch (err) { toast(err.message, 'bad'); }
       } }, el('div', { class: 'row2' }, field('Their username', who, 'rsUser'), field('Temporary password', pw, 'rsPass')), el('div', { class: 'foot' }, el('button', { class: 'btn ghost', type: 'submit' }, 'Reset password'))));
   }
+  body.push(el('h4', {}, 'Start over'), el('p', {}, 'Wipe your lifetime results back to zero. Your account, name and tables stay.'),
+    el('div', { class: 'foot', style: 'justify-content:flex-start' },
+      el('button', { class: 'btn danger', type: 'button', id: 'resetMine', onclick: () => confirmModal('Reset your stats?',
+        'Your lifetime results and every head-to-head record you are part of go back to zero. That includes your friends’ records against you. This cannot be undone.',
+        'Reset my stats', async () => { await api('/api/stats/reset', {}); toast('Your stats are back to zero.'); showLobby(); }) }, 'Reset my stats'),
+      me.admin ? el('button', { class: 'btn danger', type: 'button', id: 'resetAll', onclick: () => confirmModal('Reset everyone?',
+        'Every player’s lifetime results, every head-to-head record and the list of past sessions are deleted for the whole site. Accounts and tables stay. This cannot be undone.',
+        'Reset everyone', async () => { await api('/api/admin/wipe', {}); toast('Everyone starts from zero.'); showLobby(); }) }, 'Reset everyone’s stats') : null));
   modal('Account', body);
+}
+
+/** One more look before anything is deleted for good. */
+function confirmModal(title, text, label, run) {
+  modal(title, [el('p', {}, text), el('div', { class: 'foot' },
+    el('button', { class: 'btn ghost', type: 'button', onclick: closeModal }, 'Cancel'),
+    el('button', { class: 'btn danger', type: 'button', id: 'confirmYes', onclick: async () => { try { await run(); closeModal(); } catch (e) { toast(e.message, 'bad'); } } }, label))]);
 }
 
 // ------------------------------------------------------------------ table: connection
@@ -544,6 +560,10 @@ function renderTable(s) {
   $('#tName').textContent = s.table.name;
   const money = (v) => (c.cents ? '$' + (v / 100).toFixed(2) : v.toLocaleString());
   $('#tStakes').textContent = `${c.variant === 'plo' ? 'PLO' : 'NLH'} ${money(c.sb)}/${money(c.bb)}${c.ante ? ` · ante ${money(c.ante)}` : ''}${s.table.bombNext ? ' · bomb pot next' : ''}`;
+  const mb = $('#modeBtn'), next = s.table.rankedNext;
+  mb.textContent = (s.table.ranked ? 'Counts' : 'For fun') + (next === null || next === undefined ? '' : next ? ' → counts' : ' → for fun');
+  mb.className = 'mode ' + (s.table.ranked ? 'on' : 'off');
+  mb.title = s.table.ranked ? 'This game counts toward lifetime records and head-to-head' : 'Just for fun: nothing is recorded';
   const pb = $('#pauseBtn');
   pb.hidden = !(s.me.host && s.table.running);
   pb.textContent = s.table.paused ? 'Resume' : 'Pause';
@@ -765,6 +785,18 @@ function renderReqs(s) {
       el('button', { class: 'btn sm', type: 'button', onclick: () => send({ t: 'host', a: 'approve', uid: r.uid }) }, 'Approve'),
       el('button', { class: 'btn sm ghost', type: 'button', onclick: () => send({ t: 'host', a: 'deny', uid: r.uid }) }, 'Deny')));
   }
+  const mv = s.table.modeVote;
+  if (mv) {
+    const what = mv.want ? 'make this game count toward your records' : 'play just for fun, with nothing recorded';
+    const waiting = s.seats.filter((x) => x && mv.v[x.uid] === null).map((x) => x.name);
+    if (mv.v[s.me.uid] === null) {
+      box.append(el('div', { class: 'req ask-mode' },
+        el('span', {}, el('b', {}, mv.by), ` wants to ${what}. It only happens if everyone at the table agrees.`),
+        el('span', { class: 'sp' }),
+        el('button', { class: 'btn sm', type: 'button', onclick: () => send({ t: 'modeVote', yes: true }) }, 'Agree'),
+        el('button', { class: 'btn sm ghost', type: 'button', onclick: () => send({ t: 'modeVote', yes: false }) }, 'No')));
+    } else box.append(el('div', { class: 'req' }, el('span', {}, el('b', {}, mv.by), ` wants to ${what}. Waiting for ${waiting.join(', ') || 'the table'}…`)));
+  }
   if (s.me.req) {
     box.append(el('div', { class: 'req' }, el('span', {}, s.me.req.kind === 'seat' ? 'Waiting for the host to approve your seat…' : 'Waiting for the host to approve your chips…'), el('span', { class: 'sp' }),
       el('button', { class: 'btn sm ghost', type: 'button', onclick: () => send({ t: 'cancel' }) }, 'Cancel')));
@@ -923,7 +955,7 @@ function renderFeed(reset) {
   while (box.children.length > 220) box.firstChild.remove();
   if (stick) box.scrollTop = box.scrollHeight;
 }
-const feedLine = (e) => (e.c ? el('div', { class: 'c' }, el('b', {}, e.name), e.m) : el('div', { class: 'l k-' + e.k }, e.m));
+const feedLine = (e) => (e.c ? el('div', { class: 'c' }, e.uid && e.uid !== App.st?.me.uid ? el('b', { class: 'who', role: 'button', tabindex: 0, onclick: () => profileModal(e.uid, e.name) }, e.name) : el('b', {}, e.name), e.m) : el('div', { class: 'l k-' + e.k }, e.m));
 
 $('#chatForm').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -980,7 +1012,8 @@ function seatClick(i) {
   } },
   field('Name at the table', name, 'seatName'),
   field(`Buy-in (${fmtChips(c.minBuyIn)} to ${fmtChips(c.maxBuyIn)})`, amt, 'seatAmount'),
-  el('p', {}, direct ? 'Your buy-in goes on the ledger and counts toward your lifetime results.' : 'The host approves each buy-in. It then goes on the ledger and counts toward your lifetime results.'),
+  el('p', {}, (direct ? 'Your buy-in goes on tonight’s ledger. ' : 'The host approves each buy-in, then it goes on tonight’s ledger. ')
+    + (s.table.ranked ? 'This game counts: sitting down means your results here go on your lifetime record and head-to-head.' : 'This game is just for fun: nothing here touches your lifetime record.')),
   el('div', { class: 'foot' }, el('button', { class: 'btn', type: 'submit' }, direct ? 'Sit down' : 'Ask to sit'))));
 }
 
@@ -1021,27 +1054,53 @@ function leaveModal() {
   const s = App.st, mine = s.seats[s.me.seat];
   if (!mine) return;
   modal('Stand up?', [
-    el('p', {}, `You cash out ${mine.inHand ? 'whatever you have when this hand ends' : fmtChips(mine.stack)}. It is recorded on the ledger and in your lifetime results. You can sit back down any time with a new buy-in.`),
+    el('p', {}, `You cash out ${mine.inHand ? 'whatever you have when this hand ends' : fmtChips(mine.stack)}. It is recorded on the ledger${s.table.ranked ? ' and in your lifetime results' : ''}. You can sit back down any time with a new buy-in.`),
     el('div', { class: 'foot' }, el('button', { class: 'btn ghost', type: 'button', onclick: closeModal }, 'Stay'), el('button', { class: 'btn danger', type: 'button', onclick: () => { send({ t: 'leave' }); closeModal(); } }, 'Stand up')),
   ]);
 }
 
+/** A player's profile, as you see it: who they are and your own record against them. Nobody else sees that record. */
+async function profileBody(uid, name) {
+  let p = null;
+  try { p = await api('/api/vs/' + uid); } catch { /* shown as unavailable */ }
+  if (!p) return [el('p', {}, 'This profile is not available right now.')];
+  const vs = p.vs;
+  const tile = (v, label, cls) => el('div', { class: 'tile' }, el('b', { class: cls || '' }, v), el('span', {}, label));
+  const day = (t) => new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  const body = [el('div', { class: 'prof' }, avatar(p), el('div', {},
+    el('div', { class: 'pn' }, p.name),
+    el('div', { class: 'ps' }, [p.username ? '@' + p.username : null, p.since ? 'playing since ' + day(p.since) : null].filter(Boolean).join(' · '))))];
+  if (p.self) return body;
+  body.push(el('h4', {}, 'You against ' + (name || p.name)));
+  body.push(vs.hands
+    ? el('div', { class: 'tiles' },
+      tile(life(vs.net, true), vs.net < 0 ? 'you are down against them' : 'you are up against them', vs.net < 0 ? 'neg' : vs.net > 0 ? 'pos' : ''),
+      tile(`${vs.w}–${vs.l}`, 'hands you won–lost to each other'),
+      tile(vs.hands.toLocaleString(), 'counted hands together'))
+    : el('p', {}, 'No counted hands against each other yet.'));
+  if (p.nights.length) {
+    body.push(el('h4', {}, 'Nights you both played'));
+    for (const n of p.nights) {
+      body.push(el('div', { class: 'sess' },
+        el('div', { class: 'when' }, `${day(n.end)} · ${n.name}`, n.counted === 'none' ? el('span', { class: 'stag fun' }, 'just for fun') : n.counted === 'some' ? el('span', { class: 'stag' }, 'partly counted') : null),
+        el('div', { class: 'pills' },
+          el('span', { class: 'pill ' + (n.me < 0 ? 'neg' : n.me > 0 ? 'pos' : '') }, el('i', {}, 'You'), life(n.me, true)),
+          el('span', { class: 'pill ' + (n.them < 0 ? 'neg' : n.them > 0 ? 'pos' : '') }, el('i', {}, p.name), life(n.them, true)))));
+    }
+  }
+  body.push(el('p', {}, `Only you and ${p.name} can see your record against each other. Hands played just for fun are left out.`));
+  return body;
+}
+async function profileModal(uid, name) {
+  // someone sitting at this table: open the seat view, which adds the host tools
+  const st = App.st, i = !$('#table').hidden && st ? st.seats.findIndex((x) => x && x.uid === uid) : -1;
+  if (i >= 0) return playerModal(i);
+  modal('Profile', await profileBody(uid, name));
+}
+
 async function playerModal(i) {
   const s = App.st, d = s.seats[i], host = s.me.host, self = d.uid === s.me.uid;
-  const body = [];
-  if (!self) {
-    // your record against this player; nobody else can see it
-    let vs = null;
-    try { vs = (await api('/api/vs/' + d.uid)).vs; } catch { /* shown as unavailable */ }
-    const tile = (v, label, cls) => el('div', { class: 'tile' }, el('b', { class: cls || '' }, v), el('span', {}, label));
-    body.push(vs && vs.hands
-      ? el('div', { class: 'tiles' },
-        tile(life(vs.net, true), vs.net < 0 ? 'you are down against them' : 'you are up against them', vs.net < 0 ? 'neg' : vs.net > 0 ? 'pos' : ''),
-        tile(`${vs.w}–${vs.l}`, 'hands you won–lost to each other'),
-        tile(vs.hands.toLocaleString(), 'hands at the same table'))
-      : el('p', {}, vs ? 'You have not played a hand against each other yet.' : 'Your record against them is not available right now.'),
-    el('p', {}, 'Only you and ' + d.name + ' can see your record against each other.'));
-  }
+  const body = await profileBody(d.uid, d.name);
   if (host) {
     const stack = el('input', { type: 'text', inputmode: 'decimal', value: fromUnits(d.stack + (d.pend || 0)) });
     const hostAct = (o) => { send({ t: 'host', uid: d.uid, ...o }); closeModal(); };
@@ -1055,8 +1114,29 @@ async function playerModal(i) {
         !d.out ? el('button', { class: 'btn ghost', type: 'button', onclick: () => hostAct({ a: 'away' }) }, 'Sit them out') : null,
         el('button', { class: 'btn danger', type: 'button', onclick: () => hostAct({ a: 'kick' }) }, 'Remove from table')));
   }
-  modal(d.name, body);
+  modal('Profile', body);
 }
+
+/** For the record or just for fun: explain it, and let a seated player ask the table to switch. */
+function modeModal() {
+  const s = App.st, t = s.table, seated = s.seats.filter(Boolean).length;
+  const want = !(t.rankedNext ?? t.ranked);
+  const can = s.me.seat >= 0 || (s.me.host && !seated);
+  const alone = seated <= 1;
+  modal(t.ranked ? 'This game counts' : 'Just for fun', [
+    el('p', {}, t.ranked
+      ? 'Every hand here goes on each player’s lifetime results and on your head-to-head records against each other.'
+      : 'Nothing here is recorded: no lifetime results, no head-to-head. Tonight’s ledger still keeps score so you can settle up.'),
+    t.rankedNext !== null && t.rankedNext !== undefined ? el('p', {}, t.rankedNext ? 'Everyone agreed to make it count from the next hand.' : 'Everyone agreed to play just for fun from the next hand.') : null,
+    el('p', {}, 'Switching takes a yes from every player sitting at the table. If anyone says no, or does not answer in 30 seconds, it stays as it is.'),
+    el('div', { class: 'foot' },
+      el('button', { class: 'btn ghost', type: 'button', onclick: closeModal }, 'Close'),
+      can && !t.modeVote ? el('button', { class: 'btn', type: 'button', id: 'modeAsk', onclick: () => { send({ t: 'mode', want }); closeModal(); } },
+        alone ? (want ? 'Make it count' : 'Play just for fun') : (want ? 'Ask the table to make it count' : 'Ask the table to play for fun')) : null),
+    !can ? el('p', {}, 'Take a seat to ask the table to switch.') : null,
+  ]);
+}
+$('#modeBtn').addEventListener('click', modeModal);
 
 function settle(rows) {
   const owes = rows.filter((r) => r.net < 0).map((r) => ({ n: r.name, v: -r.net })).sort((a, b) => b.v - a.v);
@@ -1081,11 +1161,11 @@ function ledgerModal() {
     body.push(el('div', { class: 'scroll-x' }, el('table', { class: 'tbl' },
       el('thead', {}, el('tr', {}, ['Player', 'Bought in', 'Cashed out', 'Stack', 'Result'].map((x) => el('th', {}, x)))),
       el('tbody', {}, rows.map((r) => el('tr', { class: r.uid === s.me.uid ? 'me' : '' },
-        el('td', {}, r.name), el('td', {}, fmtChips(r.in)), el('td', {}, fmtChips(r.out)), el('td', {}, fmtChips(r.stack)),
+        el('td', {}, r.uid === s.me.uid ? r.name : el('button', { class: 'who-link', type: 'button', onclick: () => profileModal(r.uid, r.name) }, r.name)), el('td', {}, fmtChips(r.in)), el('td', {}, fmtChips(r.out)), el('td', {}, fmtChips(r.stack)),
         el('td', { class: r.net < 0 ? 'neg' : r.net > 0 ? 'pos' : '' }, (r.net > 0 ? '+' : r.net < 0 ? '−' : '') + fmtChips(Math.abs(r.net)))))))));
     const pay = settle(rows);
     if (pay.length) body.push(el('h4', {}, 'If you settle up now'), el('div', { class: 'pills' }, pay.map(([a, b, v]) => el('span', { class: 'pill' }, el('i', {}, `${a} pays ${b}`), fmtChips(v)))));
-    body.push(el('p', {}, 'Stacks are as of the last finished hand. The app only keeps score; it never moves money.'));
+    body.push(el('p', {}, 'Stacks are as of the last finished hand. The app only keeps score; it never moves money.' + (s.table.ranked ? '' : ' This game is just for fun, so none of it goes on lifetime records.')));
   }
   body.push(el('div', { class: 'foot' },
     rows.length ? el('button', { class: 'btn ghost', type: 'button', onclick: () => copy(['Player,Bought in,Cashed out,Stack,Result', ...rows.map((r) => [JSON.stringify(r.name), r.in, r.out, r.stack, r.net].map((x) => (typeof x === 'number' && s.cfg.cents ? (x / 100).toFixed(2) : x)).join(','))].join('\n'), 'Ledger copied as CSV.') }, 'Copy as CSV') : null,
@@ -1097,7 +1177,7 @@ $('#ledgerBtn').addEventListener('click', ledgerModal);
 function endSessionModal() {
   const audit = el('input', { type: 'checkbox' });
   modal('End the session?', [
-    el('p', {}, 'Everyone is cashed out at their current stack, the results are saved to each player’s lifetime stats, and the ledger starts fresh next time. The table and its link stay.'),
+    el('p', {}, 'Everyone is cashed out at their current stack, the night is filed under recent sessions, and the ledger starts fresh next time. Only hands played while the game counted go on lifetime records. The table and its link stay.'),
     el('label', { class: 'check' }, audit, el('span', {}, 'Also publish every hand’s deck seed for a full audit. This reveals all folded cards from tonight to everyone.')),
     el('div', { class: 'foot' }, el('button', { class: 'btn ghost', type: 'button', onclick: closeModal }, 'Keep playing'), el('button', { class: 'btn danger', type: 'button', onclick: () => { send({ t: 'host', a: 'end', audit: audit.checked }); closeModal(); } }, 'End session')),
   ]);

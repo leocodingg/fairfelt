@@ -32,7 +32,7 @@ export const DEFAULTS = {
 };
 
 /** Pauses that exist only so people can follow the action. Tests shrink them. */
-export const TIMING = { street: 700, runout: 1500, seedWait: 1500, vote: 12000, foldHold: 2200, autoAct: 500, hold: 1 };
+export const TIMING = { street: 700, runout: 1500, seedWait: 1500, vote: 12000, modeVote: 30000, foldHold: 2200, autoAct: 500, hold: 1 };
 
 const int = (v, lo, hi, dflt) => {
   v = Math.floor(Number(v));
@@ -95,6 +95,11 @@ export class Table {
     this.log = snap.log || [];
     this.logSeq = this.log.length ? this.log[this.log.length - 1].id + 1 : 1;
     this.chat = [];
+    // Does this game count toward lifetime records and head-to-head, or is it just for fun?
+    // Changing it takes a yes from every seated player.
+    this.ranked = snap.ranked ?? true;
+    this.rankedNext = null; // agreed during a hand: applies when the hand is over
+    this.modeVote = null;
 
     this.running = false;
     this.paused = false;
@@ -145,7 +150,7 @@ export class Table {
 
   snapshot() {
     return {
-      id: this.id, name: this.name, ownerUid: this.ownerUid, settings: this.settings,
+      id: this.id, name: this.name, ownerUid: this.ownerUid, settings: this.settings, ranked: this.ranked,
       seats: this.seats.map((s) => s && { uid: s.uid, name: s.name, pic: s.pic || null, stack: s.stack, sittingOut: !!s.sittingOut, banks: s.banks, pending: s.pending || 0 }),
       ledger: this.ledger, sessionId: this.sessionId, sessionStart: this.sessionStart, sessionSeeds: this.sessionSeeds,
       handNo: this.handNo, button: this.button, sinceBomb: this.sinceBomb, members: this.members,
@@ -163,7 +168,7 @@ export class Table {
       id: this.id, name: this.name, owner: this.ownerUid, ownerName: this.app.db.users[this.ownerUid]?.name || '',
       sb: S.sb, bb: S.bb, cents: S.cents, variant: S.variant, maxSeats: S.maxSeats,
       seated: this.seats.filter(Boolean).length, online: new Set([...this.conns].map((c) => c.uid)).size,
-      running: this.running && !this.paused, last: this.lastActive,
+      running: this.running && !this.paused, last: this.lastActive, ranked: this.ranked,
     };
   }
 
@@ -226,7 +231,7 @@ export class Table {
     });
     return {
       seats, hand, ledger,
-      table: { id: this.id, name: this.name, owner: this.ownerUid, running: this.running, paused: this.paused, handNo: this.handNo, bombNext: this.bombNext, ending: !!this.endAfter, session: !!this.sessionId, shuffling: !!this.pending },
+      table: { id: this.id, name: this.name, owner: this.ownerUid, running: this.running, paused: this.paused, handNo: this.handNo, bombNext: this.bombNext, ending: !!this.endAfter, session: !!this.sessionId, shuffling: !!this.pending, ranked: this.ranked, rankedNext: this.rankedNext, modeVote: this.modeVote },
     };
   }
 
@@ -283,6 +288,8 @@ export class Table {
       case 'leave': return this.onLeave(c);
       case 'chat': return this.onChat(c, m);
       case 'host': return this.onHost(c, m);
+      case 'mode': return this.proposeMode(c, !!m.want);
+      case 'modeVote': return this.onModeVote(c, !!m.yes);
       default:
     }
   }
@@ -354,13 +361,83 @@ export class Table {
     L.name = name;
     L.in += v;
     const u = this.app.db.users[uid];
-    if (u) { u.stats.buyIn += this.cu(v); u.stats.buyIns++; }
+    if (u && this.ranked) { u.stats.buyIn += this.cu(v); u.stats.buyIns++; }
   }
   cashOut(uid, v) {
     const L = this.ledger[uid];
     if (L) L.out += v;
     const u = this.app.db.users[uid];
-    if (u) u.stats.cashOut += this.cu(v);
+    if (u && this.ranked) u.stats.cashOut += this.cu(v);
+  }
+
+  // ------------------------------------------------------------ for the record, or just for fun
+
+  /** Any seated player can ask to switch. It only happens if every seated player says yes. */
+  proposeMode(c, want) {
+    const seated = this.seats.filter(Boolean).map((s) => s.uid);
+    const target = this.rankedNext ?? this.ranked;
+    if (want === target) return;
+    if (this.modeVote) return c.err('The table is already deciding that.');
+    if (!seated.length) {
+      if (c.uid !== this.ownerUid) return c.err('Only the host can change this while nobody is seated.');
+      return this.setMode(want);
+    }
+    if (!seated.includes(c.uid)) return c.err('Take a seat first: only players at the table decide this.');
+    const v = {};
+    for (const uid of seated) v[uid] = uid === c.uid ? true : null;
+    this.modeVote = { want, by: this.nameAt(this.seatOf(c.uid)), deadline: Date.now() + TIMING.modeVote, total: TIMING.modeVote, v };
+    this.t.mode = setTimeout(() => this.endModeVote(false, 'Not everyone answered'), TIMING.modeVote);
+    this.ev.push({ k: 'req' });
+    this.tallyMode();
+  }
+  onModeVote(c, yes) {
+    const mv = this.modeVote;
+    if (!mv || !(c.uid in mv.v) || mv.v[c.uid] !== null) return;
+    if (!yes) return this.endModeVote(false, `${this.nameAt(this.seatOf(c.uid))} said no`);
+    mv.v[c.uid] = true;
+    this.tallyMode();
+  }
+  /** Count the answers of the people still seated. */
+  tallyMode() {
+    const mv = this.modeVote;
+    if (!mv) return;
+    for (const uid of Object.keys(mv.v)) if (this.seatOf(uid) < 0) delete mv.v[uid];
+    if (Object.values(mv.v).every((x) => x === true)) return this.endModeVote(true);
+    this.broadcast();
+  }
+  endModeVote(ok, why) {
+    clearTimeout(this.t.mode);
+    const mv = this.modeVote;
+    if (!mv) return;
+    this.modeVote = null;
+    if (ok) return this.setMode(mv.want);
+    this.say(`${why}, so this game stays ${this.ranked ? 'on the record' : 'just for fun'}`, 'sys');
+    this.broadcast();
+  }
+  setMode(want) {
+    if (this.pending || this.hand) {
+      this.rankedNext = want === this.ranked ? null : want;
+      this.say(want ? 'Everyone agreed: from the next hand this game counts toward your records' : 'Everyone agreed: from the next hand this game is just for fun', 'sys');
+      return this.broadcast();
+    }
+    this.applyMode(want);
+    this.persist();
+    this.broadcast();
+  }
+  /**
+   * Flip the mode at a hand boundary. Lifetime money is tracked as buy-ins and cash-outs, so the chips
+   * on the table "cash out" of the record when a game stops counting and "buy in" when it starts to.
+   */
+  applyMode(want) {
+    this.rankedNext = null;
+    if (want === this.ranked) return;
+    for (const s of this.seats) {
+      const st = s && this.app.db.users[s.uid]?.stats;
+      if (!st) continue;
+      if (want) st.buyIn += this.cu(s.stack); else st.cashOut += this.cu(s.stack);
+    }
+    this.ranked = want;
+    this.say(want ? 'This game now counts toward lifetime records and head-to-head' : 'This game is now just for fun: nothing is recorded', 'sys');
   }
 
   standUp(i, quiet) {
@@ -371,6 +448,7 @@ export class Table {
     if (!quiet) this.say(`${s.name} leaves with ${this.fmt(s.stack)}`, 'sys');
     this.seats[i] = null;
     this.reqs = this.reqs.filter((r) => r.uid !== s.uid);
+    if (this.modeVote) this.tallyMode();
   }
 
   onLeave(c) { this.removeSeat(this.seatOf(c.uid)); }
@@ -745,9 +823,12 @@ export class Table {
         if (s.handsBank >= S.timeBankHands) { s.handsBank = 0; s.banks = S.timeBanks; }
       }
       const L = this.ledger[p.uid];
-      if (L) L.hands = (L.hands || 0) + 1;
+      if (L) {
+        L.hands = (L.hands || 0) + 1;
+        if (this.ranked) { L.rh = (L.rh || 0) + 1; L.rk = (L.rk || 0) + p.stack - p.start; }
+      }
       const st = db.users[p.uid]?.stats;
-      if (!st) continue;
+      if (!st || !this.ranked) continue;
       st.hands++;
       if (!h.bomb) { st.vpipD++; if (p.vpip) st.vpip++; if (p.pfr) st.pfr++; }
       if (p.sd) { st.sd++; if (p.won > 0) st.sdWon++; }
@@ -757,7 +838,7 @@ export class Table {
     const H = (db.h2h ||= {});
     const nets = h.p.map((p) => ({ uid: p.uid, net: this.cu(p.stack - p.start) }));
     const gain = nets.reduce((t, x) => t + Math.max(0, x.net), 0);
-    for (let i = 0; i < nets.length; i++) for (let j = i + 1; j < nets.length; j++) {
+    for (let i = 0; this.ranked && i < nets.length; i++) for (let j = i + 1; j < nets.length; j++) {
       const [a, b] = nets[i].uid < nets[j].uid ? [nets[i], nets[j]] : [nets[j], nets[i]];
       if (a.uid === b.uid) continue;
       const r = (H[a.uid + '|' + b.uid] ||= { net: 0, hands: 0, w: 0, l: 0 });
@@ -790,6 +871,7 @@ export class Table {
   cleanup() {
     clearTimeout(this.t.next);
     this.hand = null; this.fair = null; this.vote = null; this.turn = null;
+    if (this.rankedNext !== null) this.applyMode(this.rankedNext);
     for (let i = 0; i < this.seats.length; i++) {
       const s = this.seats[i];
       if (!s) continue;
@@ -807,21 +889,27 @@ export class Table {
   endSession(audit) {
     this.clearTimers();
     this.hand = null; this.fair = null; this.pending = null; this.vote = null; this.turn = null;
+    this.modeVote = null;
+    if (this.rankedNext !== null) this.applyMode(this.rankedNext);
     for (let i = 0; i < this.seats.length; i++) if (this.seats[i]) this.standUp(i, true);
     const db = this.app.db;
+    // net = the whole night; rnet/rhands = only the hands that counted toward records.
     const players = Object.entries(this.ledger).map(([uid, L]) => ({
       uid, name: L.name, in: this.cu(L.in), out: this.cu(L.out), net: this.cu(L.out - L.in), hands: L.hands || 0,
+      rnet: this.cu(L.rk || 0), rhands: L.rh || 0,
     }));
     if (players.length) {
-      db.sessions.push({ id: this.sessionId, table: this.id, name: this.name, start: this.sessionStart, end: Date.now(), players });
+      const all = players.reduce((t, p) => t + p.hands, 0), rec = players.reduce((t, p) => t + p.rhands, 0);
+      const counted = !all ? (this.ranked ? 'all' : 'none') : rec === all ? 'all' : rec ? 'some' : 'none';
+      db.sessions.push({ id: this.sessionId, table: this.id, name: this.name, start: this.sessionStart, end: Date.now(), counted, players });
       if (db.sessions.length > 400) db.sessions.splice(0, db.sessions.length - 400);
       for (const p of players) {
         const st = db.users[p.uid]?.stats;
-        if (!st) continue;
+        if (!st || !p.rhands) continue;
         st.sessions++;
-        if (p.net > 0) st.sessionsWon++;
-        st.best = Math.max(st.best, p.net);
-        st.worst = Math.min(st.worst, p.net);
+        if (p.rnet > 0) st.sessionsWon++;
+        st.best = Math.max(st.best, p.rnet);
+        st.worst = Math.min(st.worst, p.rnet);
       }
     }
     if (audit && this.sessionSeeds.length) {
@@ -847,6 +935,7 @@ export class Table {
       this.say('That hand stalled and was cancelled. All bets were returned.', 'sys');
       this.clearTimers();
       this.pending = null;
+      this.modeVote = null;
       return this.cleanup();
     }
     // Close out a session nobody came back to.

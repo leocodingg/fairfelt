@@ -8,7 +8,8 @@ sealed before the deal, cut by the players, and checked by each player's own bro
 - Host controls: blinds, antes, straddle, buy-in limits, seat approval, shot clock and time bank,
   run it twice, rabbit hunting, bomb pots (one or two boards), 7-2 bounty, dollars-and-cents mode
 - Ledger with settle-up suggestions, hand log, chat, per-player stats, session history
-- Private head-to-head records: click a player to see your record against them; only the two of you can see it
+- Player profiles with private head-to-head records: click any name (seat, ledger, chat, lobby) to see your record against them; only the two of you can see it
+- Counts or just for fun: each table says whether it counts toward records, and switching takes a yes from every seated player
 - Show one or both cards during or after a hand, and an optional bad beat roast (with your own GIF or MP4 link)
 - One small Node server, no build step, one dependency for WebSockets (`ws`) and one optional for Postgres (`pg`)
 
@@ -129,6 +130,14 @@ The app keeps score; it never moves money.
 - Lifetime results are stored in hundredths, so chip tables and dollar tables add up
   (1 chip = 1.00, or 100 chips = $1.00 on a dollars table).
 - A session nobody returns to for 12 hours is closed automatically so chips are never stranded.
+- **Counts or just for fun.** A new table counts. Any seated player can ask to switch from the chip in the
+  table header; it only happens if every seated player agrees within 30 seconds, and it takes effect
+  at the next hand. While a game is just for fun, the ledger still keeps score for the night but nothing
+  reaches lifetime results, hand stats or head-to-head. Under the hood the chips on the table "cash out"
+  of the record when a game stops counting and "buy in" again when it starts to, so lifetime results
+  always equal the sum of the counted hands.
+- **Starting over.** Account → Reset my stats zeroes your lifetime numbers and every head-to-head
+  record you are part of. The admin account can also reset everyone, which clears session history too.
 
 ## Layout
 
