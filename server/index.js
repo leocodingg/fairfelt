@@ -22,8 +22,9 @@ export async function createApp(env = process.env, opts = {}) {
   const cfg = {
     name: env.APP_NAME || 'Fairfelt',
     googleClientId: env.GOOGLE_CLIENT_ID || '',
-    // Guests are for trying it out. Once Google sign-in is configured they are off unless you opt in.
-    allowGuests: env.ALLOW_GUESTS ? env.ALLOW_GUESTS === 'true' : !env.GOOGLE_CLIENT_ID,
+    // Everyone signs in with a username and password. Name-only guests are off unless you opt in.
+    allowGuests: env.ALLOW_GUESTS === 'true',
+    adminUser: (env.ADMIN_USER || '').trim().toLowerCase(),
     allowedEmails: (env.ALLOWED_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
   };
   const store = await openStore(env, opts);
@@ -42,6 +43,22 @@ export async function createApp(env = process.env, opts = {}) {
     store.save();
     return db.users[id];
   }
+  // Passwords are never stored: only a salted scrypt hash.
+  const USERNAME = /^[A-Za-z0-9_.-]{3,20}$/;
+  const hashPw = (pw) => { const salt = crypto.randomBytes(16).toString('hex'); return salt + ':' + crypto.scryptSync(pw, salt, 32).toString('hex'); };
+  const checkPw = (pw, stored) => {
+    const [salt, hex] = String(stored || '').split(':');
+    if (!salt || !hex) return false;
+    const want = Buffer.from(hex, 'hex'), got = crypto.scryptSync(String(pw), salt, 32);
+    return want.length === got.length && crypto.timingSafeEqual(want, got);
+  };
+  const badPw = (pw) => (typeof pw !== 'string' || pw.length < 6 || pw.length > 200 ? 'Use a password of at least 6 characters.' : null);
+  const isAdmin = (u) => !!u && !!u.username && (cfg.adminUser ? u.username.toLowerCase() === cfg.adminUser : db.admin === u.id);
+  // Slow down password guessing: 8 misses on one username locks it for 5 minutes.
+  const misses = new Map();
+  const locked = (name) => { const m = misses.get(name); return !!m && m.n >= 8 && Date.now() < m.until; };
+  const miss = (name) => { const m = misses.get(name); const n = m && Date.now() < m.until ? m.n + 1 : 1; misses.set(name, { n, until: Date.now() + 5 * 60e3 }); };
+
   const userFromReq = (req) => {
     const uid = readToken(secret, (req.headers.authorization || '').replace(/^Bearer /, ''));
     return (uid && db.users[uid]) || null;
@@ -62,7 +79,7 @@ export async function createApp(env = process.env, opts = {}) {
     for (const t of mine) for (const uid of Object.keys(t.members)) friends.add(uid);
     const inPlay = {};
     for (const t of app.tables.values()) for (const s of t.seats) if (s) inPlay[s.uid] = (inPlay[s.uid] || 0) + t.cu(s.stack);
-    const row = (u) => ({ id: u.id, name: u.name, pic: u.pic, guest: u.guest, stats: u.stats, inPlay: inPlay[u.id] || 0 });
+    const row = (u) => ({ id: u.id, name: u.name, username: u.username || null, admin: isAdmin(u), pic: u.pic, guest: u.guest, stats: u.stats, inPlay: inPlay[u.id] || 0 });
     // Other people's lifetime numbers stay private: for each of them you get only your own record against them.
     const rival = (u) => ({ id: u.id, name: u.name, pic: u.pic, vs: versus(user.id, u.id) });
     const tableIds = new Set(mine.map((t) => t.id));
@@ -87,6 +104,35 @@ export async function createApp(env = process.env, opts = {}) {
     const p = url.pathname;
     try {
       if (p === '/api/config') return send(200, { name: cfg.name, googleClientId: cfg.googleClientId, allowGuests: cfg.allowGuests, defaults: DEFAULTS });
+
+      if (p === '/api/auth/register' && req.method === 'POST') {
+        const body = await readBody(req);
+        const username = String(body.username || '').trim();
+        if (!USERNAME.test(username)) return send(400, { error: 'Usernames are 3 to 20 letters, numbers, dots, dashes or underscores.' });
+        const why = badPw(body.password);
+        if (why) return send(400, { error: why });
+        if (db.names[username.toLowerCase()]) return send(409, { error: 'That username is taken.' });
+        // Someone already playing as a guest in this browser keeps their stats: the guest becomes the account.
+        const cur = userFromReq(req);
+        const u = cur && cur.guest && !cur.sub && !cur.username ? cur : makeUser({ name: username });
+        u.username = username; u.pw = hashPw(body.password); u.guest = false;
+        if (u.name === 'Guest' || u.name === 'Player') u.name = username;
+        db.names[username.toLowerCase()] = u.id;
+        if (!db.admin) db.admin = u.id;
+        store.save();
+        return send(200, { token: signToken(secret, u.id) });
+      }
+
+      if (p === '/api/auth/login' && req.method === 'POST') {
+        const body = await readBody(req);
+        const key = String(body.username || '').trim().toLowerCase();
+        if (locked(key)) return send(429, { error: 'Too many wrong passwords. Try again in a few minutes.' });
+        const u = db.users[db.names[key]];
+        if (!u || !checkPw(body.password, u.pw)) { miss(key); return send(401, { error: 'Wrong username or password.' }); }
+        misses.delete(key);
+        u.seen = Date.now();
+        return send(200, { token: signToken(secret, u.id) });
+      }
 
       if (p === '/api/auth/guest' && req.method === 'POST') {
         if (!cfg.allowGuests) return send(403, { error: 'Guest play is turned off on this server. Sign in with Google.' });
@@ -146,6 +192,31 @@ export async function createApp(env = process.env, opts = {}) {
         const name = cleanName(body.name);
         if (!name) return send(400, { error: 'Enter a name.' });
         user.name = name;
+        store.save();
+        return send(200, { ok: true });
+      }
+
+      if (p === '/api/password' && req.method === 'POST') {
+        const body = await readBody(req);
+        if (!user.username) return send(400, { error: 'This account has no password.' });
+        if (!checkPw(body.current, user.pw)) return send(401, { error: 'Your current password is not right.' });
+        const why = badPw(body.next);
+        if (why) return send(400, { error: why });
+        user.pw = hashPw(body.next);
+        store.save();
+        return send(200, { ok: true });
+      }
+
+      // A friend forgot their password: the admin (the first account created, or ADMIN_USER) sets a new one for them.
+      if (p === '/api/admin/reset' && req.method === 'POST') {
+        if (!isAdmin(user)) return send(403, { error: 'Only the admin account can reset passwords.' });
+        const body = await readBody(req);
+        const target = db.users[db.names[String(body.username || '').trim().toLowerCase()]];
+        if (!target) return send(404, { error: 'No account with that username.' });
+        const why = badPw(body.password);
+        if (why) return send(400, { error: why });
+        target.pw = hashPw(body.password);
+        misses.delete(target.username.toLowerCase());
         store.save();
         return send(200, { ok: true });
       }
@@ -260,6 +331,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   server.listen(port, '0.0.0.0', () => {
     console.log(`${cfg.name} is running on http://localhost:${port}`);
     console.log(`  storage:  ${store.kind}`);
-    console.log(`  sign-in:  ${cfg.googleClientId ? 'Google' : 'guest names only (set GOOGLE_CLIENT_ID to turn on Google sign-in)'}${cfg.googleClientId && cfg.allowGuests ? ' + guests' : ''}`);
+    console.log(`  sign-in:  username and password${cfg.googleClientId ? ' + Google' : ''}${cfg.allowGuests ? ' + guests' : ''}`);
   });
 }

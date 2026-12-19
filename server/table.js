@@ -15,7 +15,7 @@ export const DEFAULTS = {
   minBuyIn: 400, maxBuyIn: 4000,
   approval: true, // host approves seats and chip requests
   decisionTime: 30, // seconds per decision, 0 = no clock
-  timeBank: 60, timeBankHands: 30, // extra seconds, refilled every N hands
+  timeBanks: 3, timeBank: 30, timeBankHands: 30, // each player holds N time banks of S seconds; refilled every N hands
   rit: 'ask', // run it twice: 'no' | 'ask' | 'always'
   rabbit: true, // players may reveal undealt cards after a hand
   autoMuck: true, // beaten hands are mucked at showdown
@@ -55,7 +55,8 @@ export function sanitize(input = {}, prev = DEFAULTS) {
   num('maxBuyIn', 1, 1e12);
   if (s.maxBuyIn < s.minBuyIn) s.maxBuyIn = s.minBuyIn;
   num('decisionTime', 0, 600);
-  num('timeBank', 0, 600);
+  num('timeBanks', 0, 20);
+  num('timeBank', 5, 600);
   num('timeBankHands', 1, 1000);
   if (['no', 'ask', 'always'].includes(input.rit)) s.rit = input.rit;
   num('bombFreq', 0, 1000);
@@ -80,7 +81,7 @@ export class Table {
     this.name = snap.name || 'Home game';
     this.ownerUid = snap.ownerUid;
     this.settings = sanitize(snap.settings || {});
-    this.seats = Array.from({ length: this.settings.maxSeats }, (_, i) => (snap.seats?.[i] ? { ...snap.seats[i] } : null));
+    this.seats = Array.from({ length: this.settings.maxSeats }, (_, i) => (snap.seats?.[i] ? { ...snap.seats[i], banks: snap.seats[i].banks ?? this.settings.timeBanks } : null));
     this.ledger = snap.ledger || {};
     this.sessionId = snap.sessionId || null;
     this.sessionStart = snap.sessionStart || null;
@@ -145,7 +146,7 @@ export class Table {
   snapshot() {
     return {
       id: this.id, name: this.name, ownerUid: this.ownerUid, settings: this.settings,
-      seats: this.seats.map((s) => s && { uid: s.uid, name: s.name, pic: s.pic || null, stack: s.stack, sittingOut: !!s.sittingOut, timeBank: s.timeBank, pending: s.pending || 0 }),
+      seats: this.seats.map((s) => s && { uid: s.uid, name: s.name, pic: s.pic || null, stack: s.stack, sittingOut: !!s.sittingOut, banks: s.banks, pending: s.pending || 0 }),
       ledger: this.ledger, sessionId: this.sessionId, sessionStart: this.sessionStart, sessionSeeds: this.sessionSeeds,
       handNo: this.handNo, button: this.button, sinceBomb: this.sinceBomb, members: this.members,
       created: this.created, lastActive: this.lastActive, log: this.log.slice(-150),
@@ -195,7 +196,7 @@ export class Table {
     const S = this.settings, h = this.hand;
     const seats = this.seats.map((s) => s && {
       uid: s.uid, name: s.name, pic: s.pic || null, stack: s.stack, out: !!s.sittingOut, sitNext: !!s.sitOutNext,
-      conn: this.isOnline(s.uid), tb: s.timeBank, leaving: !!s.leaving, pend: s.pending || 0, straddle: !!s.straddle,
+      conn: this.isOnline(s.uid), tb: s.banks, leaving: !!s.leaving, pend: s.pending || 0, straddle: !!s.straddle,
     });
     let hand = null;
     if (h) {
@@ -322,7 +323,7 @@ export class Table {
   }
 
   sit(user, i, amount, name) {
-    this.seats[i] = { uid: user.id, name, pic: user.pic || null, stack: amount, sittingOut: false, timeBank: this.settings.timeBank, pending: 0 };
+    this.seats[i] = { uid: user.id, name, pic: user.pic || null, stack: amount, sittingOut: false, banks: this.settings.timeBanks, pending: 0 };
     this.buyIn(user.id, name, amount);
     this.say(`${name} sits down with ${this.fmt(amount)}`, 'sys');
   }
@@ -474,7 +475,7 @@ export class Table {
         if (next.cents !== this.settings.cents && chipsOut) return c.err('End the session before switching between chips and dollars. Nothing was changed.');
         const lastUsed = this.seats.reduce((mx, s, i) => (s ? i : mx), -1);
         if (next.maxSeats <= lastUsed) { next.maxSeats = this.settings.maxSeats; c.err('Someone is sitting in a seat you are removing, so the seat count stays.'); }
-        if (next.timeBank !== this.settings.timeBank) for (const s of this.seats) if (s) s.timeBank = next.timeBank;
+        if (next.timeBanks !== this.settings.timeBanks) for (const s of this.seats) if (s) s.banks = next.timeBanks;
         this.settings = next;
         while (this.seats.length < next.maxSeats) this.seats.push(null);
         this.seats.length = next.maxSeats;
@@ -665,14 +666,16 @@ export class Table {
     const h = this.hand;
     if (!h || h.stage !== 'betting') return;
     const p = h.p[h.toAct], seat = this.seats[p.seat];
-    if (seat && !this.turn.bank && seat.timeBank > 0) {
-      const ms = seat.timeBank * 1000;
+    if (seat && seat.banks > 0) {
+      // Out of time: spend one time bank for a fixed extension. They chain until the player runs out.
+      seat.banks--;
+      this.say(`${seat.name} uses a time bank (${seat.banks} left)`, 'sys');
+      const ms = this.settings.timeBank * 1000;
       this.turn = { seat: p.seat, deadline: Date.now() + ms, total: ms, bank: true, bankStart: Date.now() };
       this.t.act = setTimeout(() => this.clockExpired(), ms + 300);
       return this.broadcast();
     }
     if (seat) {
-      if (this.turn.bank) seat.timeBank = 0;
       seat.timeouts = (seat.timeouts || 0) + 1;
       if (seat.timeouts >= 2 && !seat.sitOutNext) { seat.sitOutNext = true; this.say(`${seat.name} is away and will sit out`, 'sys'); }
     }
@@ -700,7 +703,6 @@ export class Table {
     if (r.err) return r;
     if (manual && seat) {
       seat.timeouts = 0;
-      if (this.turn?.bank) seat.timeBank = Math.max(0, seat.timeBank - Math.ceil((Date.now() - this.turn.bankStart) / 1000));
     }
     this.flushEvents();
     this.drive();
@@ -740,7 +742,7 @@ export class Table {
       if (s && s.uid === p.uid) {
         s.stack = p.stack;
         s.handsBank = (s.handsBank || 0) + 1;
-        if (s.handsBank >= S.timeBankHands) { s.handsBank = 0; s.timeBank = S.timeBank; }
+        if (s.handsBank >= S.timeBankHands) { s.handsBank = 0; s.banks = S.timeBanks; }
       }
       const L = this.ledger[p.uid];
       if (L) L.hands = (L.hands || 0) + 1;
@@ -839,7 +841,7 @@ export class Table {
     const S = this.settings, now = Date.now();
     // A hand with a running clock that has not moved for far longer than any decision can take
     // means something went wrong. Cancel it: stacks only change when a hand finishes, so every bet is back.
-    const stalled = this.hand && this.hand.stage !== 'done' && S.decisionTime > 0 && now - (this.lastMove || now) > (S.decisionTime + S.timeBank + 90) * 1000;
+    const stalled = this.hand && this.hand.stage !== 'done' && S.decisionTime > 0 && now - (this.lastMove || now) > (S.decisionTime + S.timeBank * S.timeBanks + 90) * 1000;
     const stuckShuffle = this.pending && now - (this.lastMove || now) > 30000;
     if (stalled || stuckShuffle) {
       this.say('That hand stalled and was cancelled. All bets were returned.', 'sys');

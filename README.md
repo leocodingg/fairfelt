@@ -1,7 +1,7 @@
 # Fairfelt
 
 A private online poker table for you and your friends. Send a link, sit down, play.
-Buy-ins, cash-outs and lifetime results are tracked per Google account, and every deck is
+Buy-ins, cash-outs and lifetime results are tracked per account, and every deck is
 sealed before the deal, cut by the players, and checked by each player's own browser.
 
 - No-Limit Hold'em and Pot-Limit Omaha, 2 to 10 seats
@@ -19,30 +19,23 @@ npm install
 npm start          # http://localhost:3000
 ```
 
-With no configuration it runs in guest mode: anyone picks a name, and stats follow the browser.
-That is enough to try it. Open the link in two browser windows and play yourself.
+People sign in with a username and password they choose. Accounts and stats live in the
+database, so they follow each player onto any device. Passwords are stored only as salted
+scrypt hashes. The first account created is the admin and can reset a friend's forgotten
+password from the Account menu (or set `ADMIN_USER` to name the admin).
 
 ```bash
-npm test           # 27 tests: engine, 6,000-hand fuzz, fairness maths, bots over real WebSockets
+npm test           # 29 tests: engine, 6,000-hand fuzz, fairness maths, bots over real WebSockets
 npm run audit      # statistical audit of the shuffle (see below)
 ```
 
-## Turn on Google sign-in
+## Optional: Google sign-in
 
-1. Go to <https://console.cloud.google.com/apis/credentials> (create a project if asked, and
-   fill in the OAuth consent screen: External, your email, app name).
-2. **Create credentials > OAuth client ID > Web application.**
-3. Under **Authorized JavaScript origins** add `http://localhost:3000` and, later, your public URL
-   (for example `https://fairfelt-xxxx.onrender.com`). No redirect URI and no client secret are needed.
-4. Copy the client ID and start the server with it:
+Not needed. If you want a "Continue with Google" button next to the username form:
 
-```bash
-GOOGLE_CLIENT_ID=1234-abc.apps.googleusercontent.com npm start
-```
-
-The sign-in page now shows "Continue with Google", and guest play switches off (set
-`ALLOW_GUESTS=true` to keep both). A guest who signs in with Google keeps their stats: the guest
-profile becomes that Google account. To keep strangers out, list your friends in `ALLOWED_EMAILS`.
+1. Go to <https://console.cloud.google.com/apis/credentials>, create an OAuth client ID of type
+   **Web application**, and add your site's address under **Authorized JavaScript origins**.
+2. Set `GOOGLE_CLIENT_ID` to the client ID. `ALLOWED_EMAILS` limits which Google accounts may sign in.
 
 ## Put it online for free
 
@@ -54,8 +47,7 @@ The server needs to stay reachable while you play and needs somewhere to keep st
 2. Create a free Postgres project at <https://neon.com> and copy its connection string.
 3. On <https://render.com>: **New > Web Service**, pick the repo, build command `npm install`,
    start command `npm start`, instance type **Free**. (Or **New > Blueprint**, which reads `render.yaml`.)
-4. Add environment variables: `DATABASE_URL` (the Neon string), `GOOGLE_CLIENT_ID`, optionally `ALLOWED_EMAILS`.
-5. Add the Render URL to the Google client's Authorized JavaScript origins.
+4. Add the environment variable `DATABASE_URL` (the Neon string).
 
 Things to know about the free tier, checked against Render's and Neon's docs in December 2026:
 
@@ -76,9 +68,10 @@ and expose it with a tunnel such as Cloudflare Tunnel or ngrok. A `Dockerfile` i
 | Variable | What it does |
 | --- | --- |
 | `PORT` | Port to listen on. Default 3000. |
-| `GOOGLE_CLIENT_ID` | Enables Google sign-in. |
+| `ADMIN_USER` | Username allowed to reset passwords. Default: the first account created. |
+| `GOOGLE_CLIENT_ID` | Optional. Adds Google sign-in. |
 | `ALLOWED_EMAILS` | Comma-separated Google accounts allowed to sign in. Empty = anyone with the link. |
-| `ALLOW_GUESTS` | `true`/`false`. Defaults to `true` only when Google sign-in is off. |
+| `ALLOW_GUESTS` | `true` lets people play with just a name; their stats stay in one browser. Default off. |
 | `DATABASE_URL` | Postgres connection string. If set, all data lives in one JSONB row there. |
 | `DATA_DIR` | Folder for `fairfelt.json` when no database is set. Default `./data`. |
 | `APP_NAME` | Name in the header and browser tab. |

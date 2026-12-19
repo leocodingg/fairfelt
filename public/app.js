@@ -223,19 +223,40 @@ function renderGate(main) {
     el('div', { class: 'fan', 'aria-hidden': 'true' }, ['Ts', 'Js', 'Qs', 'Ks', 'As'].map(cardEl)),
     el('h1', {}, 'Your table. Nobody stacks the deck.'),
     el('p', { class: 'lead' }, 'Send your friends a link, sit down and play. Every deck is sealed before the deal, cut by the players, and checked by your own browser. Buy-ins and lifetime results are kept for you.'));
-  const box = el('div', { class: 'panel signin' }, el('h2', {}, App.after ? 'Sign in to join the table' : 'Sign in'));
-  if (App.cfg.googleClientId) { const g = el('div', { id: 'gbtn' }); box.append(g); loadGoogle(g); }
-  if (App.cfg.allowGuests) {
-    if (App.cfg.googleClientId) box.append(el('div', { class: 'or' }, 'or'));
-    const name = el('input', { type: 'text', maxlength: 20, placeholder: 'Your name', value: LS.get('name', '') });
-    box.append(el('form', { class: 'signin', onsubmit: async (e) => {
-      e.preventDefault();
-      if (!name.value.trim()) return name.focus();
-      LS.set('name', name.value.trim());
-      try { afterSignIn((await api('/api/auth/guest', { name: name.value })).token); } catch (err) { toast(err.message, 'bad'); }
-    } }, field('Play as a guest', name, 'guestName'), el('button', { class: App.cfg.googleClientId ? 'btn ghost' : 'btn', type: 'submit' }, 'Continue')));
-  }
-  if (!App.cfg.googleClientId) box.append(el('p', { class: 'muted' }, 'Google sign-in switches on once the server has a Google client ID. Until then your stats follow this browser.'));
+  const box = el('div', { class: 'panel signin' });
+  const draw = (mode) => {
+    const creating = mode === 'new';
+    const user = el('input', { type: 'text', maxlength: 20, autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', value: LS.get('user', '') });
+    const pass = el('input', { type: 'password', maxlength: 200, autocomplete: creating ? 'new-password' : 'current-password' });
+    box.replaceChildren(
+      el('h2', {}, App.after ? (creating ? 'Create an account to join the table' : 'Sign in to join the table') : creating ? 'Create your account' : 'Sign in'),
+      el('div', { class: 'tabs', role: 'tablist' },
+        el('button', { type: 'button', role: 'tab', 'aria-selected': String(!creating), onclick: () => draw('in') }, 'Sign in'),
+        el('button', { type: 'button', role: 'tab', 'aria-selected': String(creating), onclick: () => draw('new') }, 'Create account')),
+      el('form', { class: 'signin', onsubmit: async (e) => {
+        e.preventDefault();
+        try {
+          const j = await api(creating ? '/api/auth/register' : '/api/auth/login', { username: user.value, password: pass.value });
+          LS.set('user', user.value.trim());
+          afterSignIn(j.token);
+        } catch (err) { toast(err.message, 'bad'); }
+      } },
+      field('Username', user, 'acctUser', creating ? '3 to 20 letters, numbers, dots, dashes or underscores' : null),
+      field('Password', pass, 'acctPass', creating ? 'At least 6 characters' : null),
+      el('button', { class: 'btn', type: 'submit' }, creating ? 'Create account' : 'Sign in')),
+      el('p', { class: 'muted' }, creating ? 'Your stats are saved to this account, so they follow you on any phone, laptop or browser.' : 'Forgot your password? Ask whoever runs this site to reset it for you.'));
+    if (App.cfg.googleClientId) { const g = el('div', { id: 'gbtn' }); box.append(el('div', { class: 'or' }, 'or'), g); loadGoogle(g); }
+    if (App.cfg.allowGuests) {
+      const name = el('input', { type: 'text', maxlength: 20, placeholder: 'Your name', value: LS.get('name', '') });
+      box.append(el('div', { class: 'or' }, 'or'), el('form', { class: 'signin', onsubmit: async (e) => {
+        e.preventDefault();
+        if (!name.value.trim()) return name.focus();
+        LS.set('name', name.value.trim());
+        try { afterSignIn((await api('/api/auth/guest', { name: name.value })).token); } catch (err) { toast(err.message, 'bad'); }
+      } }, field('Play as a guest (stats stay in this browser)', name, 'guestName'), el('button', { class: 'btn ghost', type: 'submit' }, 'Continue as guest')));
+    }
+  };
+  draw(LS.get('user', '') ? 'in' : 'new');
   main.replaceChildren(el('div', { class: 'gate' }, left, box));
 }
 
@@ -250,7 +271,7 @@ function renderHome(main, d) {
   const me = d.me, st = me.stats;
   App.meName = me.name;
   $('#who').replaceChildren(avatar(me), el('span', {}, me.name),
-    el('button', { class: 'link', type: 'button', onclick: renameMe }, 'Rename'),
+    el('button', { class: 'link', type: 'button', onclick: () => accountModal(me) }, 'Account'),
     el('button', { class: 'link', type: 'button', onclick: () => { setToken(null); route(); } }, 'Sign out'));
 
   const net = st.cashOut - st.buyIn + me.inPlay;
@@ -279,9 +300,10 @@ function renderHome(main, d) {
       el('span', { class: 'ts' }, `${t.seated} of ${t.maxSeats} seated${t.owner === me.id ? ' · you host' : t.ownerName ? ' · hosted by ' + t.ownerName : ''}`),
       el('span', { class: 'ts ' + (t.running ? 'live' : '') }, t.running ? 'Playing now' : t.online ? `${t.online} here` : '')));
   }
-  const link = me.guest && App.cfg.googleClientId
-    ? el('section', { class: 'panel signin' }, el('h2', {}, 'Keep these stats'), el('p', { class: 'muted' }, 'You are playing as a guest, so your results live in this browser. Link a Google account and they follow you everywhere.'), (() => { const g = el('div', { id: 'gbtn' }); loadGoogle(g); return g; })())
-    : null;
+  // A guest (name only) can turn into a real account without losing anything.
+  const link = me.guest ? el('section', { class: 'panel signin' }, el('h2', {}, 'Keep these stats'),
+    el('p', { class: 'muted' }, 'You are playing as a guest, so your results live only in this browser. Create an account and they follow you everywhere.'),
+    el('button', { class: 'btn', type: 'button', onclick: () => upgradeModal() }, 'Create an account')) : null;
 
   const rows = [...d.board].sort((x, y) => y.vs.net - x.vs.net);
   const board = el('section', { class: 'panel' }, el('h2', {}, 'Head to head'));
@@ -324,12 +346,41 @@ function renderHome(main, d) {
 async function newTable() {
   try { go('/t/' + (await api('/api/tables', {})).id); } catch (e) { toast(e.message, 'bad'); }
 }
-function renameMe() {
-  const name = el('input', { type: 'text', maxlength: 20, value: App.meName || '', autofocus: true });
-  modal('Your name', el('form', { class: 'signin', onsubmit: async (e) => {
+function upgradeModal() {
+  const user = el('input', { type: 'text', maxlength: 20, autocomplete: 'username', autocapitalize: 'none', autofocus: true });
+  const pass = el('input', { type: 'password', maxlength: 200, autocomplete: 'new-password' });
+  modal('Create an account', el('form', { class: 'signin', onsubmit: async (e) => {
     e.preventDefault();
-    try { await api('/api/profile', { name: name.value }); closeModal(); showLobby(); } catch (err) { toast(err.message, 'bad'); }
-  } }, field('Shown in the lobby and as your default name at tables', name, 'meName'), el('div', { class: 'foot' }, el('button', { class: 'btn', type: 'submit' }, 'Save'))));
+    try { setToken((await api('/api/auth/register', { username: user.value, password: pass.value })).token); LS.set('user', user.value.trim()); closeModal(); toast('Account created. Your stats are safe.'); showLobby(); } catch (err) { toast(err.message, 'bad'); }
+  } }, field('Username', user, 'upUser', '3 to 20 letters, numbers, dots, dashes or underscores'), field('Password', pass, 'upPass', 'At least 6 characters'),
+  el('div', { class: 'foot' }, el('button', { class: 'btn', type: 'submit' }, 'Create account'))));
+}
+
+function accountModal(me) {
+  const name = el('input', { type: 'text', maxlength: 20, value: me.name || '' });
+  const body = [
+    me.username ? el('p', {}, `Signed in as ${me.username}.`) : null,
+    el('form', { class: 'row2', style: 'align-items:end', onsubmit: async (e) => {
+      e.preventDefault();
+      try { await api('/api/profile', { name: name.value }); closeModal(); showLobby(); } catch (err) { toast(err.message, 'bad'); }
+    } }, field('Display name', name, 'meName'), el('button', { class: 'btn ghost', type: 'submit' }, 'Save name')),
+  ];
+  if (me.username) {
+    const cur = el('input', { type: 'password', autocomplete: 'current-password' }), next = el('input', { type: 'password', autocomplete: 'new-password' });
+    body.push(el('h4', {}, 'Change password'), el('form', { class: 'signin', onsubmit: async (e) => {
+      e.preventDefault();
+      try { await api('/api/password', { current: cur.value, next: next.value }); closeModal(); toast('Password changed.'); } catch (err) { toast(err.message, 'bad'); }
+    } }, el('div', { class: 'row2' }, field('Current password', cur, 'pwCur'), field('New password', next, 'pwNew')), el('div', { class: 'foot' }, el('button', { class: 'btn ghost', type: 'submit' }, 'Change password'))));
+  }
+  if (me.admin) {
+    const who = el('input', { type: 'text', maxlength: 20, autocapitalize: 'none' }), pw = el('input', { type: 'text', maxlength: 200 });
+    body.push(el('h4', {}, 'Reset a friend’s password'), el('p', {}, 'You are the admin of this site. Set a temporary password for someone who forgot theirs, tell them what it is, and have them change it.'),
+      el('form', { class: 'signin', onsubmit: async (e) => {
+        e.preventDefault();
+        try { await api('/api/admin/reset', { username: who.value, password: pw.value }); who.value = ''; pw.value = ''; toast('Password reset.'); } catch (err) { toast(err.message, 'bad'); }
+      } }, el('div', { class: 'row2' }, field('Their username', who, 'rsUser'), field('Temporary password', pw, 'rsPass')), el('div', { class: 'foot' }, el('button', { class: 'btn ghost', type: 'submit' }, 'Reset password'))));
+  }
+  modal('Account', body);
 }
 
 // ------------------------------------------------------------------ table: connection
@@ -528,12 +579,13 @@ function ensureSeats(n) {
   for (let i = 0; i < n; i++) {
     const hole = el('div', { class: 'hole' }), desc = el('div', { class: 'desc' });
     const name = el('div', { class: 'name' }), stack = el('div', { class: 'stack' }), bar = el('i'), timer = el('div', { class: 'timer' }, bar);
+    const banks = el('div', { class: 'banks' }), secs = el('div', { class: 'secs' });
     const tag = el('div', { class: 'tag' }), bet = el('div', { class: 'bet none' });
-    const plate = el('button', { class: 'plate', type: 'button', onclick: () => seatClick(i) }, name, stack, timer);
+    const plate = el('button', { class: 'plate', type: 'button', onclick: () => seatClick(i) }, name, stack, timer, banks, secs);
     const sit = el('button', { class: 'sit', type: 'button', onclick: () => seatClick(i) }, 'Sit');
     const root = el('div', { class: 'seat' }, el('div', { class: 'up' }, desc, hole), plate, tag, bet, el('div', { class: 'dbtn', title: 'Dealer' }, 'D'), sit);
     wrap.append(root);
-    T.seats.push({ root, hole, desc, name, stack, timer, bar, tag, bet, plate, sit, betV: 0 });
+    T.seats.push({ root, hole, desc, name, stack, timer, bar, tag, bet, plate, sit, banks, secs, betV: 0 });
   }
 }
 
@@ -610,6 +662,11 @@ function renderSeats(s) {
     cl.toggle('dealer', !!h && h.button === i);
     E.name.textContent = d.name;
     E.stack.textContent = fmt(d.stack);
+    // time banks left, shown on every name plate
+    const tb = s.cfg.decisionTime && s.cfg.timeBanks ? d.tb : null;
+    E.banks.textContent = tb == null ? '' : String(tb);
+    E.banks.title = tb == null ? '' : `${tb} time bank${tb === 1 ? '' : 's'} left`;
+    E.banks.classList.toggle('empty', tb === 0);
 
     let cards = [];
     if (inHand && d.cards) {
@@ -639,6 +696,8 @@ function renderSeats(s) {
     const on = !!turn && turn.seat === i && turn.deadline > 0;
     E.timer.classList.toggle('on', on);
     E.timer.classList.toggle('bank', on && turn.bank);
+    cl.toggle('banking', on && turn.bank);
+    if (!on) E.secs.textContent = '';
   });
 }
 
@@ -650,6 +709,7 @@ setInterval(() => {
   if (!E) return;
   const left = turn.deadline - (Date.now() + App.dt);
   E.bar.style.transform = `scaleX(${clamp(left / turn.total, 0, 1)})`;
+  E.secs.textContent = Math.max(0, Math.ceil(left / 1000)) + 's';
   if (turn.seat === App.st.me.seat && left < 5000 && left > 4850) sfx('turn');
 }, 150);
 
@@ -1055,8 +1115,9 @@ const FIELDS = [
   ['minBuyIn', 'Smallest buy-in', 'chips'], ['maxBuyIn', 'Largest stack you can buy', 'chips'],
   ['approval', 'Host approves every seat and chip request', 'bool'],
   ['h', 'Clock'],
-  ['decisionTime', 'Seconds to act (0 = no clock)', 'int'], ['timeBank', 'Time bank, seconds', 'int'],
-  ['timeBankHands', 'Refill the time bank every N hands', 'int'], ['showdownTime', 'Seconds results stay up', 'int'],
+  ['decisionTime', 'Seconds to act (0 = no clock)', 'int'], ['showdownTime', 'Seconds results stay up', 'int'],
+  ['timeBanks', 'Time banks each player gets (0 = none)', 'int'], ['timeBank', 'Seconds added by one time bank', 'int'],
+  ['timeBankHands', 'Refill everyone’s time banks every N hands', 'int'],
   ['h', 'All-ins and showdowns'],
   ['rit', 'Run it twice', 'select', [['no', 'Off'], ['ask', 'Ask the all-in players'], ['always', 'Always']]],
   ['rabbit', 'Rabbit hunting: after a fold, players can peek at the cards that would have come', 'bool'],

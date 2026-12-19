@@ -15,6 +15,8 @@ const empty = () => ({
   secret: null,
   users: {},
   google: {},
+  names: {}, // lower-cased username -> user id
+  admin: null, // user id of the account that may reset passwords (the first one created)
   tables: {},
   sessions: [],
   h2h: {}, // 'uidA|uidB' (sorted) -> record from uidA's side; shown only to those two players

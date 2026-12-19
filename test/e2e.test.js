@@ -228,7 +228,7 @@ test('six bots play 60+ hands: no leaks, every card verifies, chips and lifetime
 test('a timed-out player is checked or folded, then sat out; heads-up still works', async () => {
   const srv = await boot({ ALLOW_GUESTS: 'true' });
   const [a, b] = await Promise.all(['Ann', 'Bob'].map(async (n) => { const x = new Bot(srv, n); await x.login(); return x; }));
-  const tid = (await a.api('/api/tables', { settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 1000, decisionTime: 1, timeBank: 0, showdownTime: 2, approval: false } })).body.id;
+  const tid = (await a.api('/api/tables', { settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 1000, decisionTime: 1, timeBanks: 0, showdownTime: 2, approval: false } })).body.id;
   await a.connect(tid); await b.connect(tid);
   await until(() => a.state && b.state);
   b.play = () => {}; // Bob never acts
@@ -322,6 +322,61 @@ test('Google sign-in creates one account per Google user, and a guest who links 
   assert.equal(sam.me.guest, false);
   assert.equal(sam.me.name, 'Sam');
   assert.equal((await get('/api/home', 'bogus')).error, 'Sign in first.');
+  await srv.close();
+});
+
+test('username and password accounts: create, sign in anywhere, wrong password, guest upgrade, admin reset, lockout', async () => {
+  const srv = await boot({ ALLOW_GUESTS: 'true' });
+  const call = async (p, body, token) => { const r = await fetch(srv.base + p, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', authorization: token ? 'Bearer ' + token : '' }, body: body ? JSON.stringify(body) : undefined }); return { status: r.status, body: await r.json() }; };
+
+  assert.equal((await call('/api/auth/register', { username: 'x', password: 'secret1' })).status, 400, 'username too short');
+  assert.equal((await call('/api/auth/register', { username: 'leo', password: '123' })).status, 400, 'password too short');
+  const leo = await call('/api/auth/register', { username: 'Leo', password: 'hunter22' });
+  assert.equal(leo.status, 200);
+  assert.equal((await call('/api/auth/register', { username: 'leo', password: 'another1' })).status, 409, 'usernames are unique, ignoring case');
+
+  // a second device signs in with the same username and lands on the same account
+  const again = await call('/api/auth/login', { username: 'LEO', password: 'hunter22' });
+  assert.equal(again.status, 200);
+  const a = (await call('/api/home', null, leo.body.token)).body.me, b = (await call('/api/home', null, again.body.token)).body.me;
+  assert.equal(a.id, b.id);
+  assert.equal(a.username, 'Leo'); assert.equal(a.guest, false); assert.equal(a.admin, true, 'first account is the admin');
+  assert.equal((await call('/api/auth/login', { username: 'leo', password: 'nope-nope' })).status, 401);
+  assert.equal((await call('/api/auth/login', { username: 'ghost', password: 'whatever1' })).status, 401);
+
+  // the password itself is never stored or sent back
+  const saved = JSON.stringify(srv.app.db);
+  assert.ok(!saved.includes('hunter22'));
+  assert.ok(!JSON.stringify((await call('/api/home', null, leo.body.token)).body).includes(srv.app.db.users[a.id].pw));
+
+  // a guest who creates an account keeps their stats
+  const g = (await call('/api/auth/guest', { name: 'Sam' })).body.token;
+  const guest = (await call('/api/home', null, g)).body.me;
+  srv.app.db.users[guest.id].stats.hands = 41;
+  const sam = await call('/api/auth/register', { username: 'sam', password: 'samsam1' }, g);
+  const samMe = (await call('/api/home', null, sam.body.token)).body.me;
+  assert.equal(samMe.id, guest.id); assert.equal(samMe.stats.hands, 41); assert.equal(samMe.guest, false); assert.equal(samMe.admin, false);
+
+  // change your own password; the admin can reset someone else's; nobody else can
+  assert.equal((await call('/api/password', { current: 'wrong', next: 'newpass1' }, sam.body.token)).status, 401);
+  assert.equal((await call('/api/password', { current: 'samsam1', next: 'newpass1' }, sam.body.token)).status, 200);
+  assert.equal((await call('/api/auth/login', { username: 'sam', password: 'samsam1' })).status, 401);
+  assert.equal((await call('/api/auth/login', { username: 'sam', password: 'newpass1' })).status, 200);
+  assert.equal((await call('/api/admin/reset', { username: 'leo', password: 'takeover1' }, sam.body.token)).status, 403);
+  assert.equal((await call('/api/admin/reset', { username: 'sam', password: 'temp-1234' }, leo.body.token)).status, 200);
+  assert.equal((await call('/api/auth/login', { username: 'sam', password: 'temp-1234' })).status, 200);
+
+  // repeated wrong guesses lock the username for a while, even for the right password
+  for (let i = 0; i < 8; i++) await call('/api/auth/login', { username: 'leo', password: 'guess-' + i });
+  assert.equal((await call('/api/auth/login', { username: 'leo', password: 'hunter22' })).status, 429);
+  await srv.close();
+});
+
+test('guests are off unless the server opts in', async () => {
+  const srv = await boot({});
+  const r = await fetch(srv.base + '/api/auth/guest', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"name":"x"}' });
+  assert.equal(r.status, 403);
+  assert.equal((await (await fetch(srv.base + '/api/config')).json()).allowGuests, false);
   await srv.close();
 });
 
