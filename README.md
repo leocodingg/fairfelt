@@ -132,7 +132,7 @@ The app keeps score; it never moves money.
 - A session nobody returns to for 12 hours is closed automatically so chips are never stranded.
 - **Straight to the table.** Opening the site signed in takes you to your most recent table (or opens a
   fresh one) with the invite link on the felt. Stats, head-to-head and your table list live at `/home`
-  (the Stats button or the logo).
+  (the Account button in the table header).
 - **Deleting tables.** The host can delete a table from the list at `/home` or from Options → Host tools.
   If people are still seated they are cashed out and the night is filed first; past sessions and
   lifetime stats are kept. On someone else's table you can only remove it from your own list.

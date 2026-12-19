@@ -281,7 +281,7 @@ function renderHome(main, d) {
   const me = d.me, st = me.stats;
   App.meName = me.name;
   $('#who').replaceChildren(avatar(me), el('span', {}, me.name),
-    el('button', { class: 'link', type: 'button', onclick: () => accountModal(me) }, 'Account'),
+    el('button', { class: 'link', type: 'button', id: 'acctSettings', onclick: () => accountModal(me) }, 'Name & password'),
     el('button', { class: 'link', type: 'button', onclick: () => { setToken(null); route(); } }, 'Sign out'));
 
   const net = st.cashOut - st.buyIn + me.inPlay;
@@ -407,7 +407,7 @@ function accountModal(me) {
       me.admin ? el('button', { class: 'btn danger', type: 'button', id: 'resetAll', onclick: () => confirmModal('Reset everyone?',
         'Every player’s lifetime results, every head-to-head record and the list of past sessions are deleted for the whole site. Accounts and tables stay. This cannot be undone.',
         'Reset everyone', async () => { await api('/api/admin/wipe', {}); toast('Everyone starts from zero.'); showLobby(); }) }, 'Reset everyone’s stats') : null));
-  modal('Account', body);
+  modal('Name & password', body);
 }
 
 /** One more look before anything is deleted for good. */
@@ -576,6 +576,7 @@ function roast(loser, desc, winner, cfg) {
 function renderTable(s) {
   const c = s.cfg;
   $('#tName').textContent = s.table.name;
+  $('#acctPic').textContent = (s.me.name || '?').trim().charAt(0).toUpperCase();
   const money = (v) => (c.cents ? '$' + (v / 100).toFixed(2) : v.toLocaleString());
   $('#tStakes').textContent = `${c.variant === 'plo' ? 'PLO' : 'NLH'} ${money(c.sb)}/${money(c.bb)}${c.ante ? ` · ante ${money(c.ante)}` : ''}${s.table.bombNext ? ' · bomb pot next' : ''}`;
   const mb = $('#modeBtn'), next = s.table.rankedNext;

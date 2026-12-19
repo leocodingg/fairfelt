@@ -359,7 +359,8 @@ button.pill:hover { outline: 1px solid var(--line); }
 .prof .ps { font-size: 12.5px; color: var(--mute); }
 @media (max-width: 760px) {
   /* no room in the phone header: the chip sits just under it, top right of the felt */
-  #modeBtn { position: fixed; top: 58px; right: 10px; z-index: 19; }
+  .tmeta { position: fixed; top: 56px; right: 10px; z-index: 19; display: flex; align-items: center; gap: 8px; max-width: 72vw; }
+  .tmeta .tname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; font-size: 13px; color: var(--mute); }
 }
 /* lobby: delete or remove a table */
 .trow-wrap { position: relative; }
@@ -374,3 +375,7 @@ button.pill:hover { outline: 1px solid var(--line); }
 a.tbtn { text-decoration: none; display: inline-flex; align-items: center; }
 @media (max-width: 760px) { .only-wide { display: none !important; } }
 .felt-wrap.tall .invite { max-width: 80%; }
+/* the Account button in the table header: avatar plus label, avatar only on phones */
+.tbtn.acct { gap: 7px; padding-left: 6px; }
+.tbtn.acct .avatar { width: 22px; height: 22px; font-size: 11px; }
+@media (max-width: 760px) { .tbtn.acct { padding: 0 5px; } .tbtn.acct .lbl { display: none; } }
