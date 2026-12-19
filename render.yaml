@@ -1,0 +1,18 @@
+# Render blueprint: New > Blueprint > pick this repo.
+services:
+  - type: web
+    name: fairfelt
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL      # free disk is wiped on every restart: use a Postgres URL (e.g. Neon) so stats survive
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: ALLOWED_EMAILS
+        sync: false

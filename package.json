@@ -1,0 +1,21 @@
+{
+  "name": "fairfelt",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Private online poker table for friends, with sealed, player-cut, browser-verified shuffles.",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "local": "node --env-file=.env server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node --test",
+    "audit": "node tools/audit-shuffle.js"
+  },
+  "dependencies": {
+    "pg": "^8.13.0",
+    "ws": "^8.18.0"
+  }
+}

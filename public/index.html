@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fairfelt</title>
+<meta name="description" content="A private poker table for you and your friends. Every deck is sealed before the deal and checked by your own browser.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2315131b'/%3E%3Cpath d='M16 5l9 11-9 11-9-11z' fill='%23e2b85c'/%3E%3C/svg%3E">
+<link rel="preload" href="/fonts/onest.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<!-- Lobby: sign-in, your tables, lifetime stats, leaderboard -->
+<div id="lobby" class="lobby" hidden>
+  <header class="lhead">
+    <a class="brand" href="/" data-link><span class="pip" aria-hidden="true"></span><span class="bn" data-brand>Fairfelt</span></a>
+    <div id="who" class="who"></div>
+  </header>
+  <main id="lmain" class="lmain"></main>
+</div>
+
+<!-- Table -->
+<div id="table" class="table" hidden>
+  <header class="tbar">
+    <a class="brand" href="/" data-link title="Back to the lobby"><span class="pip" aria-hidden="true"></span><span class="bn" data-brand>Fairfelt</span></a>
+    <div class="tmeta"><span id="tName" class="tname"></span><span id="tStakes" class="tstakes"></span></div>
+    <div class="tbtns">
+      <button id="fairBtn" class="tbtn fair" type="button" title="How this hand was dealt, and what your browser checked"><span class="shield" aria-hidden="true"></span><span id="fairTxt">Sealed</span></button>
+      <button id="inviteBtn" class="tbtn" type="button">Invite</button>
+      <button id="ledgerBtn" class="tbtn" type="button">Ledger</button>
+      <button id="optBtn" class="tbtn" type="button">Options</button>
+      <button id="chatBtn" class="tbtn only-small" type="button">Chat</button>
+    </div>
+  </header>
+
+  <div class="stage" id="stage">
+    <div class="reqs" id="reqs"></div>
+    <div class="felt-wrap" id="felt">
+      <div class="felt"><div class="stitch"></div><div class="mark" data-brand>Fairfelt</div></div>
+      <div class="mid">
+        <div class="pot" id="pot" hidden><span class="pl">Pot</span><b id="potV"></b><span class="ps" id="potS"></span></div>
+        <div class="boards" id="boards"></div>
+        <div class="note" id="note"></div>
+      </div>
+      <div id="seats"></div>
+    </div>
+  </div>
+
+  <aside class="dock" id="dock" aria-label="Table log and chat">
+    <div class="dhead"><span>Log &amp; chat</span><button id="logBtn" class="link" type="button">Full log</button><button id="dockClose" class="link only-small" type="button">Close</button></div>
+    <div class="feed" id="feed"></div>
+    <form id="chatForm" class="chat" autocomplete="off">
+      <input id="chatIn" maxlength="300" placeholder="Say something" aria-label="Chat message">
+      <button type="submit">Send</button>
+    </form>
+  </aside>
+
+  <div class="hud" id="hud">
+    <div class="seatctl" id="seatctl"></div>
+    <div class="actions" id="actions"></div>
+  </div>
+  <div class="conn" id="conn" hidden>Reconnecting…</div>
+</div>
+
+<div id="modal" class="modal" hidden><div class="sheet" id="sheet" role="dialog" aria-modal="true"></div></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

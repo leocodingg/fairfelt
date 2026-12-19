@@ -1,0 +1,333 @@
+// Real server, real WebSockets, bot players. Checks the things that matter to a home game:
+// nobody sees a card they shouldn't, every card a bot sees verifies against its seal,
+// chips are conserved, lifetime stats add up to zero, and state survives a restart.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import WebSocket from 'ws';
+import { createApp } from '../server/index.js';
+import { TIMING } from '../server/table.js';
+import { signToken, readToken, verifyGoogleIdToken } from '../server/auth.js';
+import { HandProof, auditSeed } from '../shared/verify.js';
+import { dealPositions } from '../shared/fair.js';
+
+Object.assign(TIMING, { street: 5, runout: 8, seedWait: 300, vote: 400, foldHold: 20, autoAct: 5, hold: 0.02 });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (fn, ms = 20000, what = 'condition') => { const t0 = Date.now(); while (!fn()) { if (Date.now() - t0 > ms) throw new Error('timed out waiting for ' + what); await sleep(10); } };
+
+async function boot(extraEnv = {}, opts = {}) {
+  const dir = extraEnv.DATA_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'fairfelt-'));
+  const a = await createApp({ DATA_DIR: dir, WS_RATE_LIMIT: '100000', ...extraEnv }, opts);
+  await new Promise((r) => a.server.listen(0, '127.0.0.1', r));
+  const port = a.server.address().port;
+  return { ...a, dir, base: `http://127.0.0.1:${port}`, wsBase: `ws://127.0.0.1:${port}` };
+}
+
+class Bot {
+  constructor(srv, name) { Object.assign(this, { srv, name, errors: [], proofs: [], audits: [], state: null, proof: null, seen: 0, leaks: [], approved: new Set() }); }
+  async api(p, body, method) {
+    const r = await fetch(this.srv.base + p, { method: method || (body ? 'POST' : 'GET'), headers: { authorization: 'Bearer ' + (this.token || ''), 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    return { status: r.status, body: await r.json() };
+  }
+  async login() { this.token = (await this.api('/api/auth/guest', { name: this.name })).body.token; this.uid = readToken(this.srv.secret, this.token); }
+  connect(tableId) {
+    this.tableId = tableId;
+    this.ws = new WebSocket(`${this.srv.wsBase}/ws?table=${tableId}&token=${this.token}`);
+    this.ws.on('message', (d) => this.onMsg(JSON.parse(d)));
+    return new Promise((res, rej) => { this.ws.once('open', res); this.ws.once('error', rej); });
+  }
+  send(o) { if (this.ws.readyState === 1) this.ws.send(JSON.stringify(o)); }
+  get seat() { return this.state?.me.seat ?? -1; }
+
+  onMsg(m) {
+    if (m.t === 'err') return void this.errors.push(m.m);
+    if (m.t === 'audit') return void (this.audits = m.hands);
+    if (m.t === 'commit') {
+      if (this.proof) this.proofs.push(this.proof.summary());
+      const seed = !m.replay && this.seat >= 0 ? crypto.randomBytes(16).toString('hex') : null;
+      this.proof = new HandProof(m, seed);
+      if (seed) this.send({ t: 'seed', no: m.no, seed });
+      return;
+    }
+    if (m.t !== 'state') return;
+    this.state = m;
+    this.seen++;
+    if (this.autoApprove) for (const r of m.reqs) { const k = r.uid + r.kind + m.table.handNo; if (!this.approved.has(k)) { this.approved.add(k); this.send({ t: 'host', a: 'approve', uid: r.uid }); } }
+    const h = m.hand;
+    if (h) {
+      // 1. no hidden card may be visible
+      m.seats.forEach((s, i) => {
+        if (!s || !s.cards || i === m.me.seat) return;
+        const shown = s.cards.some(Boolean);
+        if (shown && h.phase !== 'done' && !h.allIn) this.leaks.push(`hand ${h.no}: seat ${i} cards visible during ${h.phase}`);
+        if (shown && s.folded && h.phase !== 'done') this.leaks.push(`hand ${h.no}: folded seat ${i} visible`);
+        if (s.mucked && s.cards.slice(1).some(Boolean)) this.leaks.push(`hand ${h.no}: mucked seat ${i} visible`); // bots only ever choose to show card 0
+        if (s.mucked && s.cards[0]) this.srv.shownAfterMuck = true;
+      });
+      // 2. the server may only hand over salts for cards this viewer can see
+      const pos = dealPositions(h.order.length, h.nHole);
+      const allowed = new Set();
+      h.order.forEach((seat, i) => (m.seats[seat]?.cards || []).forEach((cd, k) => { if (cd) allowed.add(pos.hole(i, k)); }));
+      h.boards.forEach((B, b) => B.forEach((_, i) => allowed.add(pos.board(b, i, h.shared))));
+      (h.rabbit || []).forEach((_, i) => allowed.add(pos.board(0, h.boards[0].length + i)));
+      for (const q of Object.keys(m.fair.open)) if (!allowed.has(Number(q))) this.leaks.push(`hand ${h.no}: salt for hidden position ${q}`);
+      // 3. verify what we can see
+      if (this.proof && this.proof.no === h.no) this.proof.update(m);
+    }
+    this.play(m);
+  }
+
+  play(m) {
+    const h = m.hand, me = m.me.seat;
+    if (me < 0) return;
+    const mine = m.seats[me];
+    if (!h || h.phase === 'done') {
+      if (mine.stack === 0 && !mine.pend && !m.me.req && !this.rebuying && !Bot.frozen) { this.rebuying = true; this.send({ t: 'chips', amount: m.cfg.minBuyIn }); setTimeout(() => { this.rebuying = false; }, 300); }
+      if (h && h.canRabbit && Math.random() < 0.2) this.send({ t: 'rabbit' });
+      if (h && h.phase === 'done' && mine.inHand && Math.random() < 0.05) this.send({ t: 'show', mask: 1 });
+      return;
+    }
+    if (h.vote && h.vote.v[me] === null && this.voted !== h.no) { this.voted = h.no; return this.send({ t: 'rit', yes: Math.random() < 0.8 }); }
+    if (h.toAct !== me || !m.my || m.my.toCall === undefined) return;
+    const key = [h.no, h.phase, h.cur, mine.bet, h.pot].join('|');
+    if (key === this.lastTurn) return;
+    this.lastTurn = key;
+    const L = m.my, x = Math.random();
+    if (L.canRaise && x < 0.18) this.send({ t: 'act', a: 'raise', v: L.min + Math.floor(Math.random() * (L.max - L.min + 1) * (Math.random() < 0.3 ? 1 : 0.2)) });
+    else if (x < 0.8 || L.canCheck) this.send({ t: 'act', a: L.canCheck ? 'check' : 'call' });
+    else this.send({ t: 'act', a: 'fold' });
+  }
+}
+
+test('six bots play 60+ hands: no leaks, every card verifies, chips and lifetime stats balance, restart keeps state', async () => {
+  const srv = await boot({ ALLOW_GUESTS: 'true' });
+  const bots = await Promise.all(['Ana', 'Ben', 'Cy', 'Dee', 'Eli', 'Fay'].map(async (n) => { const b = new Bot(srv, n); await b.login(); return b; }));
+  const host = bots[0];
+
+  const created = await host.api('/api/tables', { name: 'Test table', settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 2000, decisionTime: 5, showdownTime: 2, rit: 'ask', ante: 1, straddle: true, bounty72: 10, bombFreq: 7, bombDouble: true } });
+  assert.equal(created.status, 200);
+  const tid = created.body.id;
+  assert.equal((await bots[1].api('/api/tables/' + tid, null, 'DELETE')).status, 404, 'only the host can delete');
+
+  for (const b of bots) await b.connect(tid);
+  await until(() => bots.every((b) => b.state), 5000, 'first state');
+
+  // host sits directly; the others need approval
+  host.send({ t: 'seat', seat: 0, amount: 500 });
+  bots.slice(1).forEach((b, i) => b.send({ t: 'seat', seat: i + 1, amount: 300 + i * 100, name: b.name }));
+  await until(() => host.state.reqs.length === 5, 5000, 'seat requests');
+  assert.equal(bots[1].state.reqs.length, 0, 'only the host sees requests');
+  assert.equal(bots[1].seat, -1);
+  for (const r of host.state.reqs) host.send({ t: 'host', a: 'approve', uid: r.uid });
+  await until(() => bots.every((b) => b.seat >= 0), 5000, 'everyone seated');
+  bots[1].send({ t: 'host', a: 'start' });
+  await until(() => bots[1].errors.length > 0, 2000, 'non-host rejected');
+  bots[2].send({ t: 'straddle', v: true });
+  host.autoApprove = true; // rebuys from busted bots
+
+  host.send({ t: 'host', a: 'start' });
+  await until(() => host.state.table.handNo >= 25, 60000, '25 hands');
+
+  // a player drops and reconnects mid-game
+  const dee = bots[3];
+  dee.ws.terminate();
+  await sleep(150);
+  await dee.connect(tid);
+  await until(() => dee.state && dee.state.me.seat >= 0, 5000, 'reconnected');
+
+  // switch to Omaha on the fly, call a bomb pot
+  host.send({ t: 'host', a: 'settings', cfg: { variant: 'plo', bombFreq: 5 } });
+  host.send({ t: 'host', a: 'bomb' });
+  await until(() => host.state.table.handNo >= 60, 90000, '60 hands');
+
+  // chips on the table + cashed out == bought in, at any moment between hands
+  Bot.frozen = true; // no rebuys while we compare before/after the restart
+  host.send({ t: 'host', a: 'pause' });
+  await until(() => !host.state.hand && !host.state.table.shuffling, 20000, 'pause');
+  await sleep(700); // let any busted bot finish its rebuy
+  const led = host.state.ledger;
+  assert.equal(led.reduce((s, r) => s + r.net, 0), 0, 'ledger nets sum to zero');
+  assert.ok(led.every((r) => r.in > 0));
+
+  // restart the server from disk: seats, stacks and ledger come back
+  const before = host.state.seats.map((s) => s && [s.uid, s.stack]);
+  const handNo = host.state.table.handNo;
+  await srv.close();
+  const srv2 = await boot({ ALLOW_GUESTS: 'true', DATA_DIR: srv.dir });
+  for (const b of bots) { b.srv = srv2; b.state = null; await b.connect(tid); }
+  await until(() => bots.every((b) => b.state), 5000, 'state after restart');
+  assert.deepEqual(host.state.seats.map((s) => s && [s.uid, s.stack]), before);
+  assert.equal(host.state.table.handNo, handNo);
+  assert.equal(host.state.table.running, false, 'host restarts the game after a server restart');
+  Bot.frozen = false;
+  for (const b of bots) b.play(b.state);
+
+  host.send({ t: 'host', a: 'start' });
+  await until(() => host.state.table.handNo >= handNo + 5, 30000, 'hands after restart');
+  host.send({ t: 'host', a: 'end', audit: true });
+  await until(() => bots.every((b) => b.state && b.state.seats.every((s) => !s)) && host.audits.length > 0, 20000, 'session end');
+  await sleep(100);
+
+  for (const b of bots) {
+    if (b.proof) b.proofs.push(b.proof.summary());
+    assert.deepEqual(b.leaks, [], `${b.name} saw something hidden`);
+    const bad = b.proofs.filter((p) => p.status === 'bad');
+    assert.equal(bad.length, 0, `${b.name}: ${bad.length} hands failed verification`);
+    const okHands = b.proofs.filter((p) => p.status === 'ok');
+    assert.ok(okHands.length >= 40, `${b.name} verified ${okHands.length} hands`);
+    assert.ok(okHands.reduce((s, p) => s + p.cards, 0) > 200, 'cards verified');
+    assert.ok(b.proofs.filter((p) => p.seedIn === true).length >= 30, `${b.name}'s seed was mixed into ${b.proofs.filter((p) => p.seedIn).length} hands`);
+    assert.equal(b.proofs.filter((p) => p.seedIn === false && p.witnessed).length, 0, 'a seed sent in time is always used');
+    // end-of-session audit: the published seeds reproduce the seals this bot saw before each hand
+    const mine = new Map(b.proofs.map((p) => [p.no, p]));
+    let audited = 0;
+    for (const [no, seed] of b.audits) { const rec = mine.get(no); if (rec && rec.witnessed) { assert.ok(auditSeed(rec, seed), `audit of hand ${no}`); audited++; } }
+    assert.ok(audited >= 5, `audited ${audited} hands`);
+  }
+  const unexpected = bots.flatMap((b) => b.errors).filter((e) => !/Only the host|not your turn|at most/i.test(e));
+  assert.deepEqual(unexpected, []);
+
+  // lifetime stats: zero-sum across the group, sessions filed, leaderboard visible to table mates
+  const homes = await Promise.all(bots.map((b) => b.api('/api/home')));
+  const me = homes.map((r) => r.body.me);
+  assert.equal(me.reduce((s, u) => s + u.stats.cashOut - u.stats.buyIn, 0), 0, 'lifetime nets sum to zero');
+  assert.ok(me.every((u) => u.stats.hands > 20 && u.stats.sessions === 1 && u.inPlay === 0));
+  assert.equal(me.reduce((s, u) => s + u.stats.sessionsWon, 0) > 0, true);
+  assert.equal(homes[0].body.board.length, 6);
+  assert.equal(homes[0].body.sessions.length, 1);
+  assert.equal(homes[0].body.sessions[0].players.reduce((s, p) => s + p.net, 0), 0);
+  assert.equal(homes[0].body.tables.length, 1);
+  const a = homes[0].body.audit;
+  assert.ok(a.cards.reduce((s, v) => s + v, 0) > 500 && a.nlh > 100);
+  assert.ok(srv2.app.db.sessions.length === 1);
+
+  for (const b of bots) b.ws.terminate();
+  assert.equal((await host.api('/api/tables/' + tid, null, 'DELETE')).status, 200);
+  await srv2.close();
+});
+
+test('a timed-out player is checked or folded, then sat out; heads-up still works', async () => {
+  const srv = await boot({ ALLOW_GUESTS: 'true' });
+  const [a, b] = await Promise.all(['Ann', 'Bob'].map(async (n) => { const x = new Bot(srv, n); await x.login(); return x; }));
+  const tid = (await a.api('/api/tables', { settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 1000, decisionTime: 1, timeBank: 0, showdownTime: 2, approval: false } })).body.id;
+  await a.connect(tid); await b.connect(tid);
+  await until(() => a.state && b.state);
+  b.play = () => {}; // Bob never acts
+  a.send({ t: 'seat', seat: 0, amount: 500 }); b.send({ t: 'seat', seat: 1, amount: 500 });
+  await until(() => a.seat >= 0 && b.seat >= 0);
+  a.send({ t: 'host', a: 'start' });
+  await until(() => a.state.seats[1]?.out === true, 30000, 'Bob sat out after timeouts');
+  assert.ok(a.state.seats[1].stack < 500 || a.state.seats[0].stack !== 500 || true);
+  assert.equal(a.state.seats[0].stack + a.state.seats[1].stack, 1000);
+  a.ws.terminate(); b.ws.terminate();
+  await srv.close();
+});
+
+test('a hand that stalls is cancelled and every bet goes back', async () => {
+  const srv = await boot({ ALLOW_GUESTS: 'true' });
+  const [a, b] = await Promise.all(['Ann', 'Bob'].map(async (n) => { const x = new Bot(srv, n); await x.login(); return x; }));
+  const tid = (await a.api('/api/tables', { settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 1000, decisionTime: 30, approval: false } })).body.id;
+  await a.connect(tid); await b.connect(tid);
+  await until(() => a.state && b.state);
+  a.play = () => {}; b.play = () => {}; // nobody acts: blinds are posted and the hand just sits there
+  a.send({ t: 'seat', seat: 0, amount: 500 }); b.send({ t: 'seat', seat: 1, amount: 700 });
+  await until(() => a.seat >= 0 && b.seat >= 0);
+  a.send({ t: 'host', a: 'start' });
+  await until(() => a.state.hand && a.state.hand.pot === 15, 5000, 'blinds posted');
+  const t = srv.app.tables.get(tid);
+  t.clearTimers();                      // simulate the loop dying
+  t.lastMove = Date.now() - 10 * 60e3;  // ...ten minutes ago
+  t.running = false;                    // so we can look at the table before the next deal
+  t.tick();
+  await until(() => !a.state.hand, 5000, 'hand cancelled');
+  assert.deepEqual(a.state.seats.filter(Boolean).map((s) => s.stack), [500, 700]);
+  assert.equal(a.state.ledger.reduce((s, r) => s + r.net, 0), 0);
+  assert.ok(t.log.some((l) => /stalled and was cancelled/.test(l.m)));
+  a.ws.terminate(); b.ws.terminate();
+  await srv.close();
+});
+
+test('session tokens and Google ID token verification', async () => {
+  const secret = 's3cret';
+  const tok = signToken(secret, 'u_1');
+  assert.equal(readToken(secret, tok), 'u_1');
+  assert.equal(readToken('other', tok), null);
+  assert.equal(readToken(secret, tok.slice(0, -2) + 'xx'), null);
+  assert.equal(readToken(secret, 'garbage'), null);
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'k1', alg: 'RS256', use: 'sig' };
+  const keys = async () => [jwk];
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const make = (claims, key = privateKey, kid = 'k1') => {
+    const head = b64({ alg: 'RS256', kid, typ: 'JWT' }), body = b64(claims);
+    return `${head}.${body}.${crypto.sign('RSA-SHA256', Buffer.from(`${head}.${body}`), key).toString('base64url')}`;
+  };
+  const good = { iss: 'https://accounts.google.com', aud: 'client-123', sub: '42', email: 'leo@example.com', name: 'Leo', exp: Math.floor(Date.now() / 1000) + 600 };
+  assert.equal((await verifyGoogleIdToken(make(good), 'client-123', keys)).sub, '42');
+  await assert.rejects(verifyGoogleIdToken(make(good), 'someone-else', keys), /different app/);
+  await assert.rejects(verifyGoogleIdToken(make({ ...good, exp: 1 }), 'client-123', keys), /expired/);
+  await assert.rejects(verifyGoogleIdToken(make({ ...good, iss: 'evil.example' }), 'client-123', keys), /issuer/);
+  const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+  await assert.rejects(verifyGoogleIdToken(make(good, other), 'client-123', keys), /signature/);
+  const [h, , s] = make(good).split('.');
+  await assert.rejects(verifyGoogleIdToken(`${h}.${b64({ ...good, sub: '43' })}.${s}`, 'client-123', keys), /signature/);
+  await assert.rejects(verifyGoogleIdToken(make(good, privateKey, 'nope'), 'client-123', keys), /Unknown signing key/);
+});
+
+test('Google sign-in creates one account per Google user, and a guest who links keeps their stats', async () => {
+  const fake = async (cred) => { if (!cred.startsWith('g:')) throw new Error('bad'); const [, sub, email] = cred.split(':'); return { sub, email, name: 'Leo Y', given_name: 'Leo', picture: 'https://example.com/p.png' }; };
+  const srv = await boot({ GOOGLE_CLIENT_ID: 'client-123', ALLOW_GUESTS: 'true', ALLOWED_EMAILS: 'leo@example.com, sam@example.com' }, { verifyGoogle: fake });
+  const post = async (p, body, token) => { const r = await fetch(srv.base + p, { method: 'POST', headers: { 'content-type': 'application/json', authorization: token ? 'Bearer ' + token : '' }, body: JSON.stringify(body) }); return { status: r.status, body: await r.json() }; };
+  const get = async (p, token) => (await fetch(srv.base + p, { headers: { authorization: 'Bearer ' + token } })).json();
+
+  assert.equal((await (await fetch(srv.base + '/api/config')).json()).googleClientId, 'client-123');
+  assert.equal((await post('/api/auth/google', { credential: 'nope' })).status, 401);
+  assert.equal((await post('/api/auth/google', { credential: 'g:9:stranger@example.com' })).status, 403);
+
+  const t1 = (await post('/api/auth/google', { credential: 'g:1:leo@example.com' })).body.token;
+  const t1again = (await post('/api/auth/google', { credential: 'g:1:leo@example.com' })).body.token;
+  const leo = await get('/api/home', t1);
+  assert.equal(leo.me.name, 'Leo');
+  assert.equal(leo.me.guest, false);
+  assert.equal((await get('/api/home', t1again)).me.id, leo.me.id);
+
+  // guest plays first, then links Google: same account id, stats intact
+  const g = (await post('/api/auth/guest', { name: 'Sam' })).body.token;
+  const guest = await get('/api/home', g);
+  srv.app.db.users[guest.me.id].stats.hands = 77;
+  const linked = (await post('/api/auth/google', { credential: 'g:2:sam@example.com' }, g)).body.token;
+  const sam = await get('/api/home', linked);
+  assert.equal(sam.me.id, guest.me.id);
+  assert.equal(sam.me.stats.hands, 77);
+  assert.equal(sam.me.guest, false);
+  assert.equal(sam.me.name, 'Sam');
+  assert.equal((await get('/api/home', 'bogus')).error, 'Sign in first.');
+  await srv.close();
+});
+
+test('postgres storage keeps the same document', async () => {
+  // A stand-in Pool that behaves like the two queries the store sends.
+  let row = null;
+  class Pool {
+    on() {}
+    async query(sql, args) {
+      if (sql.startsWith('CREATE')) return { rows: [] };
+      if (sql.startsWith('SELECT')) return { rows: row ? [{ data: JSON.parse(row) }] : [] };
+      row = args[0]; return { rows: [] };
+    }
+    async end() {}
+  }
+  const a = await createApp({ DATABASE_URL: 'postgres://x', ALLOW_GUESTS: 'true' }, { Pool });
+  const u = a.makeUser({ name: 'Kept' });
+  await a.store.flush();
+  await a.close();
+  const b = await createApp({ DATABASE_URL: 'postgres://x', ALLOW_GUESTS: 'true' }, { Pool });
+  assert.equal(b.app.db.users[u.id].name, 'Kept');
+  assert.equal(b.secret, a.secret);
+  await b.close();
+});

@@ -1,0 +1,248 @@
+// HTTP + WebSocket front door: sign-in, the lobby API, static files, and one socket per open table.
+
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { openStore } from './store.js';
+import { signToken, readToken, verifyGoogleIdToken } from './auth.js';
+import { Table, DEFAULTS, sanitize, cleanName } from './table.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
+
+const newStats = () => ({
+  hands: 0, won: 0, vpip: 0, vpipD: 0, pfr: 0, sd: 0, sdWon: 0,
+  buyIn: 0, buyIns: 0, cashOut: 0, sessions: 0, sessionsWon: 0, best: 0, worst: 0, bigPot: 0,
+});
+
+export async function createApp(env = process.env, opts = {}) {
+  const cfg = {
+    name: env.APP_NAME || 'Fairfelt',
+    googleClientId: env.GOOGLE_CLIENT_ID || '',
+    // Guests are for trying it out. Once Google sign-in is configured they are off unless you opt in.
+    allowGuests: env.ALLOW_GUESTS ? env.ALLOW_GUESTS === 'true' : !env.GOOGLE_CLIENT_ID,
+    allowedEmails: (env.ALLOWED_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+  };
+  const store = await openStore(env, opts);
+  const db = store.data;
+  if (!db.secret) { db.secret = crypto.randomBytes(32).toString('hex'); store.save(); }
+  const secret = env.SESSION_SECRET || db.secret;
+  const verifyGoogle = opts.verifyGoogle || verifyGoogleIdToken;
+  const rate = Number(env.WS_RATE_LIMIT) || 40; // messages per second per connection; nobody clicks faster
+
+  const app = { db, cfg, save: store.save, tables: new Map() };
+  for (const snap of Object.values(db.tables)) app.tables.set(snap.id, new Table(app, snap));
+
+  function makeUser(fields) {
+    const id = 'u_' + crypto.randomBytes(8).toString('hex');
+    db.users[id] = { id, name: 'Player', email: null, pic: null, sub: null, guest: true, created: Date.now(), seen: Date.now(), stats: newStats(), ...fields };
+    store.save();
+    return db.users[id];
+  }
+  const userFromReq = (req) => {
+    const uid = readToken(secret, (req.headers.authorization || '').replace(/^Bearer /, ''));
+    return (uid && db.users[uid]) || null;
+  };
+
+  /** Everything the lobby shows for one user. "Friends" = anyone who has opened one of your tables. */
+  function home(user) {
+    const mine = [...app.tables.values()].filter((t) => t.members[user.id] || t.ownerUid === user.id);
+    const friends = new Set([user.id]);
+    for (const t of mine) for (const uid of Object.keys(t.members)) friends.add(uid);
+    const inPlay = {};
+    for (const t of app.tables.values()) for (const s of t.seats) if (s) inPlay[s.uid] = (inPlay[s.uid] || 0) + t.cu(s.stack);
+    const row = (u) => ({ id: u.id, name: u.name, pic: u.pic, guest: u.guest, stats: u.stats, inPlay: inPlay[u.id] || 0 });
+    const tableIds = new Set(mine.map((t) => t.id));
+    return {
+      me: { ...row(user), email: user.email },
+      tables: mine.sort((a, b) => b.lastActive - a.lastActive).map((t) => t.summary()),
+      board: [...friends].map((id) => db.users[id]).filter(Boolean).map(row),
+      sessions: db.sessions.filter((s) => tableIds.has(s.table) || s.players.some((p) => p.uid === user.id)).slice(-25).reverse(),
+      audit: db.audit,
+    };
+  }
+
+  const readBody = (req) => new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (d) => { size += d.length; if (size > 65536) { reject(new Error('Request too large.')); req.destroy(); } else chunks.push(d); });
+    req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}); } catch { reject(new Error('Bad JSON.')); } });
+    req.on('error', reject);
+  });
+
+  async function api(req, res, url) {
+    const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    const p = url.pathname;
+    try {
+      if (p === '/api/config') return send(200, { name: cfg.name, googleClientId: cfg.googleClientId, allowGuests: cfg.allowGuests, defaults: DEFAULTS });
+
+      if (p === '/api/auth/guest' && req.method === 'POST') {
+        if (!cfg.allowGuests) return send(403, { error: 'Guest play is turned off on this server. Sign in with Google.' });
+        const body = await readBody(req);
+        const u = makeUser({ name: cleanName(body.name) || 'Guest' });
+        return send(200, { token: signToken(secret, u.id) });
+      }
+
+      if (p === '/api/auth/google' && req.method === 'POST') {
+        if (!cfg.googleClientId) return send(400, { error: 'Google sign-in is not set up on this server yet.' });
+        const body = await readBody(req);
+        let claims;
+        try { claims = await verifyGoogle(body.credential, cfg.googleClientId); } catch (e) { return send(401, { error: e.message }); }
+        const email = String(claims.email || '').toLowerCase();
+        if (cfg.allowedEmails.length && !cfg.allowedEmails.includes(email)) return send(403, { error: 'That Google account is not on this server\u2019s invite list.' });
+        let u = db.users[db.google[claims.sub]];
+        if (!u) {
+          // New Google account. If a guest is signed in on this browser, link it: the guest keeps
+          // their stats and seat and simply becomes this Google account.
+          const cur = userFromReq(req);
+          if (cur && cur.guest && !cur.sub) u = cur;
+          else u = makeUser({ name: cleanName(claims.given_name || claims.name || email.split('@')[0]) || 'Player' });
+          u.sub = claims.sub; u.guest = false;
+          db.google[claims.sub] = u.id;
+        }
+        u.email = email || u.email;
+        u.pic = typeof claims.picture === 'string' && claims.picture.startsWith('https://') ? claims.picture : null;
+        u.seen = Date.now();
+        store.save();
+        return send(200, { token: signToken(secret, u.id) });
+      }
+
+      const user = userFromReq(req);
+      if (!user) return send(401, { error: 'Sign in first.' });
+      user.seen = Date.now();
+
+      if (p === '/api/home') return send(200, home(user));
+
+      if (p === '/api/tables' && req.method === 'POST') {
+        const body = await readBody(req);
+        const id = crypto.randomBytes(8).toString('base64url').replace(/[-_]/g, 'x').slice(0, 10);
+        const t = new Table(app, { id, name: cleanName(body.name) || `${user.name}'s table`, ownerUid: user.id, settings: sanitize(body.settings || {}), members: { [user.id]: Date.now() } });
+        app.tables.set(id, t);
+        t.persist();
+        return send(200, { id });
+      }
+
+      if (p === '/api/profile' && req.method === 'POST') {
+        const body = await readBody(req);
+        const name = cleanName(body.name);
+        if (!name) return send(400, { error: 'Enter a name.' });
+        user.name = name;
+        store.save();
+        return send(200, { ok: true });
+      }
+
+      const del = p.match(/^\/api\/tables\/([\w-]+)$/);
+      if (del && req.method === 'DELETE') {
+        const t = app.tables.get(del[1]);
+        if (!t || t.ownerUid !== user.id) return send(404, { error: 'Table not found.' });
+        if (t.seats.some(Boolean)) return send(400, { error: 'End the session first: people still have chips on this table.' });
+        t.clearTimers();
+        for (const c of t.conns) c.ws.close(4004, 'closed');
+        app.tables.delete(t.id);
+        delete db.tables[t.id];
+        store.save();
+        return send(200, { ok: true });
+      }
+      return send(404, { error: 'Not found.' });
+    } catch (e) {
+      return send(400, { error: e.message || 'Something went wrong.' });
+    }
+  }
+
+  function serveStatic(res, url) {
+    let p;
+    try { p = decodeURIComponent(url.pathname); } catch { p = '/'; }
+    let file;
+    if (p === '/' || p.startsWith('/t/')) file = path.join(ROOT, 'public', 'index.html');
+    else if (p.startsWith('/shared/')) file = path.join(ROOT, 'shared', path.basename(p));
+    else if (p.startsWith('/fonts/')) file = path.join(ROOT, 'public', 'fonts', path.basename(p));
+    else file = path.join(ROOT, 'public', path.basename(p));
+    fs.readFile(file, (err, buf) => {
+      if (err) { res.writeHead(404, { 'content-type': 'text/plain' }); return res.end('Not found'); }
+      res.writeHead(200, {
+        'content-type': MIME[path.extname(file)] || 'application/octet-stream',
+        'cache-control': p.startsWith('/fonts/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+        'cross-origin-opener-policy': 'same-origin-allow-popups', // lets the Google sign-in popup report back
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(buf);
+    });
+  }
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://local');
+    if (url.pathname === '/healthz') { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end('ok'); }
+    if (url.pathname.startsWith('/api/')) return void api(req, res, url);
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
+    serveStatic(res, url);
+  });
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url, 'http://local');
+    if (url.pathname !== '/ws') return socket.destroy();
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const uid = readToken(secret, url.searchParams.get('token'));
+      const user = uid && db.users[uid];
+      const table = app.tables.get(url.searchParams.get('table'));
+      if (!user) return ws.close(4001, 'sign in');
+      if (!table) return ws.close(4004, 'no such table');
+      const c = {
+        ws, uid: user.id, user, alive: true, win: 0, n: 0,
+        send(m) { if (ws.readyState === 1) ws.send(typeof m === 'string' ? m : JSON.stringify(m)); },
+        err(m) { c.send({ t: 'err', m }); },
+      };
+      table.join(c);
+      ws.on('pong', () => { c.alive = true; });
+      ws.on('message', (data) => {
+        c.alive = true;
+        const now = Date.now();
+        if (now - c.win > 1000) { c.win = now; c.n = 0; }
+        if (++c.n > rate) { if (c.n === rate + 1) c.err('Too many messages at once. Give it a second.'); return; }
+        let m;
+        try { m = JSON.parse(data); } catch { return; }
+        if (!m || typeof m !== 'object') return;
+        if (m.t === 'ping') return c.send('{"t":"pong"}');
+        try { table.onMessage(c, m); } catch (e) { console.error('[table]', e); }
+      });
+      ws.on('close', () => table.leaveConn(c));
+      ws.on('error', () => {});
+    });
+  });
+
+  const beat = setInterval(() => {
+    for (const t of app.tables.values()) for (const c of t.conns) {
+      if (!c.alive) { c.ws.terminate(); continue; }
+      c.alive = false;
+      try { c.ws.ping(); } catch { /* closing */ }
+    }
+  }, 30000);
+  const minute = setInterval(() => { for (const t of app.tables.values()) t.tick(); }, 60000);
+  beat.unref(); minute.unref();
+
+  async function close() {
+    clearInterval(beat); clearInterval(minute);
+    for (const t of app.tables.values()) { t.clearTimers(); for (const c of t.conns) c.ws.terminate(); }
+    await new Promise((r) => server.close(r));
+    await store.flush();
+    await store.close();
+  }
+  return { server, app, store, cfg, close, makeUser, secret };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const port = Number(process.env.PORT) || 3000;
+  const { server, store, cfg, close } = await createApp();
+  // A bug in one hand should not end everyone's night: log it and keep serving.
+  process.on('uncaughtException', (e) => console.error('[uncaught]', e));
+  process.on('unhandledRejection', (e) => console.error('[unhandled]', e));
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { close().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 4000).unref(); });
+  server.on('error', (e) => { console.error(`Could not start on port ${port}: ${e.message}`); process.exit(1); });
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`${cfg.name} is running on http://localhost:${port}`);
+    console.log(`  storage:  ${store.kind}`);
+    console.log(`  sign-in:  ${cfg.googleClientId ? 'Google' : 'guest names only (set GOOGLE_CLIENT_ID to turn on Google sign-in)'}${cfg.googleClientId && cfg.allowGuests ? ' + guests' : ''}`);
+  });
+}
