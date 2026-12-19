@@ -361,3 +361,16 @@ button.pill:hover { outline: 1px solid var(--line); }
   /* no room in the phone header: the chip sits just under it, top right of the felt */
   #modeBtn { position: fixed; top: 58px; right: 10px; z-index: 19; }
 }
+/* lobby: delete or remove a table */
+.trow-wrap { position: relative; }
+.trow-wrap + .trow-wrap { margin-top: 8px; }
+.trow-wrap .trow { padding-right: 84px; }
+.trow-x { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); font: 600 12px var(--f-body); color: var(--mute); background: none; border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; cursor: pointer; }
+.trow-x:hover { color: var(--stop); border-color: var(--stop); }
+/* the invite link on the felt while waiting for players */
+.invite { display: flex; align-items: center; gap: 8px; max-width: 100%; background: rgba(0,0,0,.45); border: 1px solid rgba(255,255,255,.16); border-radius: 999px; padding: 5px 5px 5px 14px; }
+.invite .url { font: 600 13px var(--f-num); color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; user-select: all; }
+.invite .btn { flex: none; }
+a.tbtn { text-decoration: none; display: inline-flex; align-items: center; }
+@media (max-width: 760px) { .only-wide { display: none !important; } }
+.felt-wrap.tall .invite { max-width: 80%; }

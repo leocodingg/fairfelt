@@ -130,6 +130,12 @@ The app keeps score; it never moves money.
 - Lifetime results are stored in hundredths, so chip tables and dollar tables add up
   (1 chip = 1.00, or 100 chips = $1.00 on a dollars table).
 - A session nobody returns to for 12 hours is closed automatically so chips are never stranded.
+- **Straight to the table.** Opening the site signed in takes you to your most recent table (or opens a
+  fresh one) with the invite link on the felt. Stats, head-to-head and your table list live at `/home`
+  (the Stats button or the logo).
+- **Deleting tables.** The host can delete a table from the list at `/home` or from Options → Host tools.
+  If people are still seated they are cashed out and the night is filed first; past sessions and
+  lifetime stats are kept. On someone else's table you can only remove it from your own list.
 - **Counts or just for fun.** A new table counts. Any seated player can ask to switch from the chip in the
   table header; it only happens if every seated player agrees within 30 seconds, and it takes effect
   at the next hand. While a game is just for fun, the ledger still keeps score for the night but nothing

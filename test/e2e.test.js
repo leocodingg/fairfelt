@@ -526,6 +526,53 @@ test('resetting stats: your own, or everyone as the admin, even with chips on a 
   await srv.close();
 });
 
+test('deleting a table: the host closes it for everyone, a guest of the table only drops it from their list', async () => {
+  const srv = await boot({ ALLOW_GUESTS: 'true' });
+  const [a, b, c] = await Promise.all(['Ann', 'Bob', 'Cat'].map(async (n) => { const x = new Bot(srv, n); await x.login(); return x; }));
+  const tid = (await a.api('/api/tables', { settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 5000, decisionTime: 5, showdownTime: 2, approval: false, rit: 'no' } })).body.id;
+  const t = srv.app.tables.get(tid), users = srv.app.db.users;
+  const del = (x, id) => x.api('/api/tables/' + id, null, 'DELETE');
+  await a.connect(tid); await b.connect(tid);
+  await until(() => a.state && b.state);
+  assert.equal((await del(c, tid)).status, 404, 'a stranger cannot touch the table');
+  a.send({ t: 'seat', seat: 0, amount: 500 }); b.send({ t: 'seat', seat: 1, amount: 500 });
+  await until(() => a.seat >= 0 && b.seat >= 0);
+  const feeder = keepFed(t, [a, b], 500);
+  a.send({ t: 'host', a: 'start' });
+  await until(() => users[a.uid].stats.hands >= 3, 30000, 'three hands');
+  await until(() => t.hand && t.hand.stage !== 'done', 10000, 'a hand in progress');
+  assert.equal((await del(a, tid)).status, 400, 'not in the middle of a hand');
+  a.send({ t: 'host', a: 'pause' });
+  await until(() => !t.hand && !t.pending, 20000, 'between hands');
+  clearInterval(feeder);
+  assert.equal((await del(b, tid)).status, 400, 'a seated guest has to stand up before dropping the table');
+  assert.equal((await b.api('/api/home')).body.tables.length, 1);
+
+  // the host deletes with chips still on the table: everyone is cashed out and the night is filed first
+  assert.equal((await del(a, tid)).status, 200);
+  assert.equal(srv.app.tables.has(tid), false);
+  assert.equal(srv.app.db.tables[tid], undefined);
+  assert.equal(srv.app.db.sessions.length, 1, 'the night was filed');
+  for (const x of [a, b]) { const st = users[x.uid].stats; assert.equal(st.cashOut - st.buyIn, srv.app.db.sessions[0].players.find((p) => p.uid === x.uid).net, 'nobody loses chips to a deleted table'); }
+  assert.equal(users[a.uid].stats.cashOut - users[a.uid].stats.buyIn + users[b.uid].stats.cashOut - users[b.uid].stats.buyIn, 0);
+  await until(() => a.ws.readyState === 3 && b.ws.readyState === 3, 3000, 'everyone is disconnected from the deleted table');
+  assert.equal((await a.api('/api/home')).body.tables.length, 0);
+  assert.equal((await b.api('/api/home')).body.sessions.length, 1, 'past sessions survive the table');
+
+  // someone else's table: you can only take it off your own list
+  const t2 = (await a.api('/api/tables', {})).body.id;
+  await b.connect(t2);
+  await until(() => srv.app.tables.get(t2).members[b.uid]);
+  b.ws.terminate();
+  assert.equal((await b.api('/api/home')).body.tables.length, 1);
+  assert.equal((await del(b, t2)).status, 200);
+  assert.equal(srv.app.tables.has(t2), true, 'the host still has the table');
+  assert.equal((await b.api('/api/home')).body.tables.length, 0);
+  assert.equal((await a.api('/api/home')).body.tables.length, 1);
+  a.ws.terminate();
+  await srv.close();
+});
+
 test('guests are off unless the server opts in', async () => {
   const srv = await boot({});
   const r = await fetch(srv.base + '/api/auth/guest', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"name":"x"}' });

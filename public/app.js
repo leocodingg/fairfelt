@@ -163,7 +163,17 @@ function route() {
   const m = location.pathname.match(/^\/t\/([\w-]+)/);
   if (m && App.token) return showTable(m[1]);
   App.after = m ? location.pathname : null;
+  if (App.token && location.pathname === '/') return quickPlay();
   showLobby();
+}
+/** Signed in and no table in the address: go straight to your latest table, or open a fresh one. Stats live at /home. */
+async function quickPlay() {
+  try {
+    const d = await api('/api/home');
+    const id = d.tables[0]?.id || (await api('/api/tables', {})).id;
+    history.replaceState(null, '', '/t/' + id);
+    route();
+  } catch { showLobby(); }
 }
 addEventListener('popstate', route);
 document.addEventListener('click', (e) => {
@@ -201,7 +211,7 @@ function afterSignIn(token) {
   setToken(token);
   const to = App.after;
   App.after = null;
-  if (to) go(to); else route();
+  go(to || '/');
 }
 
 function loadGoogle(target) {
@@ -294,11 +304,13 @@ function renderHome(main, d) {
   if (!d.tables.length) tables.append(el('p', { class: 'empty' }, 'No tables yet. Start one, then send the link to your friends.'));
   for (const t of d.tables) {
     const stakes = t.cents ? `$${(t.sb / 100).toFixed(2)}/$${(t.bb / 100).toFixed(2)}` : `${t.sb}/${t.bb}`;
-    tables.append(el('a', { class: 'trow', href: '/t/' + t.id, 'data-link': true },
+    const host = t.owner === me.id;
+    tables.append(el('div', { class: 'trow-wrap' }, el('a', { class: 'trow', href: '/t/' + t.id, 'data-link': true },
       el('span', { class: 'tn' }, t.name),
       el('span', { class: 'ts num' }, `${t.variant === 'plo' ? 'PLO' : 'NLH'} ${stakes}${t.ranked === false ? ' · for fun' : ''}`),
       el('span', { class: 'ts' }, `${t.seated} of ${t.maxSeats} seated${t.owner === me.id ? ' · you host' : t.ownerName ? ' · hosted by ' + t.ownerName : ''}`),
-      el('span', { class: 'ts ' + (t.running ? 'live' : '') }, t.running ? 'Playing now' : t.online ? `${t.online} here` : '')));
+      el('span', { class: 'ts ' + (t.running ? 'live' : '') }, t.running ? 'Playing now' : t.online ? `${t.online} here` : '')),
+      el('button', { class: 'trow-x', type: 'button', title: host ? 'Delete this table' : 'Remove from my list', 'aria-label': (host ? 'Delete ' : 'Remove ') + t.name, onclick: () => deleteTable(t, host) }, host ? 'Delete' : 'Remove')));
   }
   // A guest (name only) can turn into a real account without losing anything.
   const link = me.guest ? el('section', { class: 'panel signin' }, el('h2', {}, 'Keep these stats'),
@@ -344,6 +356,12 @@ function renderHome(main, d) {
   main.replaceChildren(el('div', { class: 'cols' }, el('div', { class: 'stackcol' }, lifePanel, tables, link), el('div', { class: 'stackcol' }, board, sessions, audit)));
 }
 
+/** The host deletes a table for everyone; anyone else just takes it off their own list. */
+function deleteTable(t, host, then) {
+  const run = async () => { await api('/api/tables/' + t.id, null, 'DELETE'); toast(host ? 'Table deleted.' : 'Removed from your list.'); (then || showLobby)(); };
+  if (!host) return confirmModal('Remove this table from your list?', `${t.name} stays open for its host. You can come back any time with the invite link.`, 'Remove', run);
+  confirmModal('Delete this table?', `${t.name} and its invite link stop working for everyone. ` + (t.seated ? 'Players still seated are cashed out and the night is filed first. ' : '') + 'Past sessions and lifetime stats are kept. This cannot be undone.', 'Delete table', run);
+}
 async function newTable() {
   try { go('/t/' + (await api('/api/tables', {})).id); } catch (e) { toast(e.message, 'bad'); }
 }
@@ -429,7 +447,7 @@ function connect() {
   ws.onmessage = (e) => { if (App.ws === ws) onMsg(JSON.parse(e.data)); };
   ws.onclose = (e) => {
     if (App.ws !== ws) return;
-    if (e.code === 4004) { toast('That table does not exist any more.', 'bad'); return go('/'); }
+    if (e.code === 4004) { toast('That table does not exist any more.', 'bad'); return go('/home'); }
     if (e.code === 4001) { setToken(null); App.after = location.pathname; return route(); }
     $('#conn').hidden = false;
     App.retryT = setTimeout(() => { if (App.tid === id) connect(); }, Math.min(8000, 600 * 2 ** App.retry++));
@@ -770,7 +788,7 @@ function renderMid(s) {
   if (!t.running || t.paused) {
     if (s.me.host) {
       n.append(el('button', { class: 'btn big', type: 'button', disabled: ready < 2, onclick: () => send({ t: 'host', a: t.paused ? 'resume' : 'start' }) }, t.paused ? 'Resume game' : 'Start game'));
-      if (ready < 2) n.append(el('div', { class: 'sub' }, s.me.seat < 0 ? 'Pick a seat, then send the invite link to your friends. The game needs two players with chips.' : 'Waiting for a second player with chips. Send the invite link to your friends.'));
+      if (ready < 2) n.append(el('div', { class: 'sub' }, s.me.seat < 0 ? 'Pick a seat, then send this link to your friends. The game needs two players with chips.' : 'Waiting for a second player with chips. Send this link to your friends.'), inviteBox());
     } else n.append(el('div', { class: 'sub' }, t.paused ? 'The host paused the game.' : s.me.seat < 0 ? 'Pick an open seat to join.' : 'Waiting for the host to start the game.'));
   } else if (ready < 2) n.append(el('div', { class: 'sub' }, 'Waiting for another player with chips…'));
 }
@@ -990,6 +1008,12 @@ async function copy(text, done) {
     modal('Copy this', [i]);
     i.select();
   }
+}
+const inviteUrl = () => location.origin + '/t/' + App.tid;
+/** The table's link with a copy button, shown on the felt while the table waits for players. */
+function inviteBox() {
+  return el('div', { class: 'invite' }, el('span', { class: 'url' }, inviteUrl().replace(/^https?:\/\//, '')),
+    el('button', { class: 'btn sm', type: 'button', id: 'copyInvite', onclick: () => copy(inviteUrl(), 'Invite link copied. Send it to your friends.') }, 'Copy link'));
 }
 $('#inviteBtn').addEventListener('click', () => copy(location.origin + '/t/' + App.tid, 'Invite link copied. Send it to your friends.'));
 
@@ -1281,7 +1305,8 @@ function optionsModal(tab = 'game') {
       el('div', { class: 'foot', style: 'justify-content:flex-start' },
         s.table.running && !s.table.paused ? el('button', { class: 'btn ghost', type: 'button', onclick: () => h('pause') }, 'Pause after this hand') : el('button', { class: 'btn ghost', type: 'button', onclick: () => h(s.table.paused ? 'resume' : 'start') }, s.table.paused ? 'Resume game' : 'Start game'),
         el('button', { class: 'btn ghost', type: 'button', onclick: () => h('bomb') }, s.table.bombNext ? 'Cancel the bomb pot' : 'Make the next hand a bomb pot'),
-        el('button', { class: 'btn danger', type: 'button', onclick: endSessionModal }, 'End session…')),
+        el('button', { class: 'btn danger', type: 'button', onclick: endSessionModal }, 'End session…'),
+        el('button', { class: 'btn danger', type: 'button', id: 'delTable', onclick: () => deleteTable({ id: App.tid, name: s.table.name, seated: s.seats.filter(Boolean).length }, true, () => go('/home')) }, 'Delete table…')),
       el('p', {}, 'Click any player’s name plate to change their stack, sit them out, remove them, or hand over hosting.'));
   }
   modal('Options', body, { wide: tab === 'game' });

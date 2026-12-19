@@ -259,8 +259,18 @@ export async function createApp(env = process.env, opts = {}) {
       const del = p.match(/^\/api\/tables\/([\w-]+)$/);
       if (del && req.method === 'DELETE') {
         const t = app.tables.get(del[1]);
-        if (!t || t.ownerUid !== user.id) return send(404, { error: 'Table not found.' });
-        if (t.seats.some(Boolean)) return send(400, { error: 'End the session first: people still have chips on this table.' });
+        if (!t || !(t.ownerUid === user.id || t.members[user.id])) return send(404, { error: 'Table not found.' });
+        if (t.ownerUid !== user.id) {
+          // someone else's table: just take it off your own list
+          if (t.seatOf(user.id) >= 0) return send(400, { error: 'Stand up from that table first.' });
+          delete t.members[user.id];
+          db.tables[t.id] = t.snapshot();
+          store.save();
+          return send(200, { ok: true });
+        }
+        if (t.hand || t.pending) return send(400, { error: 'A hand is being played. Pause the game, then delete the table.' });
+        // an open session is closed first, so everyone is cashed out and the night is filed
+        if (t.sessionId) t.endSession();
         t.clearTimers();
         for (const c of t.conns) c.ws.close(4004, 'closed');
         app.tables.delete(t.id);
@@ -278,7 +288,7 @@ export async function createApp(env = process.env, opts = {}) {
     let p;
     try { p = decodeURIComponent(url.pathname); } catch { p = '/'; }
     let file;
-    if (p === '/' || p.startsWith('/t/')) file = path.join(ROOT, 'public', 'index.html');
+    if (p === '/' || p === '/home' || p.startsWith('/t/')) file = path.join(ROOT, 'public', 'index.html');
     else if (p.startsWith('/shared/')) file = path.join(ROOT, 'shared', path.basename(p));
     else if (p.startsWith('/fonts/')) file = path.join(ROOT, 'public', 'fonts', path.basename(p));
     else file = path.join(ROOT, 'public', path.basename(p));
