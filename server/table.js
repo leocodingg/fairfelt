@@ -19,6 +19,9 @@ export const DEFAULTS = {
   rit: 'ask', // run it twice: 'no' | 'ask' | 'always'
   rabbit: true, // players may reveal undealt cards after a hand
   autoMuck: true, // beaten hands are mucked at showdown
+  showLive: true, // a player still in the hand may turn cards face up before it ends
+  beatFx: true, // roast the table when three of a kind or better loses at showdown
+  beatUrl: '', // optional https link to a GIF or MP4 to play for a bad beat
   bombFreq: 0, // bomb pot every N hands (0 = only when the host calls one)
   bombAnte: 5, // in big blinds
   bombDouble: false, // bomb pots use two boards
@@ -45,7 +48,7 @@ export function sanitize(input = {}, prev = DEFAULTS) {
   if (s.sb > s.bb) s.sb = s.bb;
   num('ante', 0, 1e9);
   if (input.anteType === 'all' || input.anteType === 'bb') s.anteType = input.anteType;
-  for (const k of ['straddle', 'approval', 'rabbit', 'autoMuck', 'bombDouble', 'cents']) {
+  for (const k of ['straddle', 'approval', 'rabbit', 'autoMuck', 'bombDouble', 'cents', 'showLive', 'beatFx']) {
     if (typeof input[k] === 'boolean') s[k] = input[k];
   }
   num('minBuyIn', 1, 1e12);
@@ -60,6 +63,7 @@ export function sanitize(input = {}, prev = DEFAULTS) {
   num('bounty72', 0, 1e9);
   num('showdownTime', 2, 30);
   num('maxSeats', 2, 10);
+  if (typeof input.beatUrl === 'string') { const u = input.beatUrl.trim().slice(0, 300); s.beatUrl = /^https:\/\/[^\s"'<>]+$/.test(u) ? u : ''; }
   return s;
 }
 
@@ -405,9 +409,11 @@ export class Table {
 
   onShow(c, m) {
     const h = this.hand;
-    if (!h || h.stage !== 'done') return;
+    if (!h) return;
+    const live = h.stage !== 'done';
+    if (live && !this.settings.showLive) return c.err('The host has turned off showing cards during a hand.');
     const idx = h.p.findIndex((p) => p.uid === c.uid);
-    if (idx < 0 || !h.showVoluntarily(idx, Math.floor(Number(m.mask)) || 0)) return;
+    if (idx < 0 || !h.showVoluntarily(idx, Math.floor(Number(m.mask)) || 0, live)) return;
     const p = h.p[idx];
     this.say(`${this.nameAt(p.seat)} shows ${pretty(p.hole.filter((_, k) => (p.shown >> k) & 1))}`);
     this.broadcast();
@@ -621,6 +627,10 @@ export class Table {
           break;
         }
         case 'bounty': this.say(`${who} wins with 7-2 and collects ${f(e.v)} in bounties`, 'win'); break;
+        case 'beat':
+          this.say(`Bad beat: ${who}'s ${e.desc} loses to ${this.nameAt(e.by)}'s ${e.over}`, 'sys');
+          this.ev.push({ k: 'beat', seat: e.seat, by: e.by, desc: e.desc, over: e.over });
+          break;
         case 'rit': this.say(e.yes ? 'Running it twice' : 'Running it once', 'sys'); break;
         default:
       }
@@ -740,6 +750,18 @@ export class Table {
       if (!h.bomb) { st.vpipD++; if (p.vpip) st.vpip++; if (p.pfr) st.pfr++; }
       if (p.sd) { st.sd++; if (p.won > 0) st.sdWon++; }
       if (p.won > 0) { st.won++; st.bigPot = Math.max(st.bigPot, this.cu(p.won)); }
+    }
+    // Head-to-head: split each loser's loss among the winners in proportion to what they won.
+    const H = (db.h2h ||= {});
+    const nets = h.p.map((p) => ({ uid: p.uid, net: this.cu(p.stack - p.start) }));
+    const gain = nets.reduce((t, x) => t + Math.max(0, x.net), 0);
+    for (let i = 0; i < nets.length; i++) for (let j = i + 1; j < nets.length; j++) {
+      const [a, b] = nets[i].uid < nets[j].uid ? [nets[i], nets[j]] : [nets[j], nets[i]];
+      if (a.uid === b.uid) continue;
+      const r = (H[a.uid + '|' + b.uid] ||= { net: 0, hands: 0, w: 0, l: 0 });
+      r.hands++;
+      if (a.net > 0 && b.net < 0) { r.net += Math.round((a.net * -b.net) / gain); r.w++; }
+      else if (a.net < 0 && b.net > 0) { r.net -= Math.round((b.net * -a.net) / gain); r.l++; }
     }
     // Deck audit: tally every card that actually left the deck.
     const A = db.audit;

@@ -104,28 +104,54 @@ function syncCards(box, list, extraClass) {
 
 // ------------------------------------------------------------------ sound
 
-let AC = null;
+let AC = null, NOISE = null;
 function sfx(kind) {
   if (!App.prefs.sound) return;
   try {
     AC = AC || new (window.AudioContext || window.webkitAudioContext)();
     if (AC.state === 'suspended') AC.resume();
-    const t0 = AC.currentTime;
-    const tone = (f, d, type = 'sine', g = 0.05, at = 0) => {
+    if (!NOISE) { // one second of white noise, reused for every click and swish
+      NOISE = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+      const d = NOISE.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+    const t0 = AC.currentTime + 0.005;
+    const out = AC.destination;
+    const tone = (f, d, at = 0, g = 0.05, type = 'sine', f2) => {
       const o = AC.createOscillator(), a = AC.createGain();
-      o.type = type; o.frequency.value = f;
-      a.gain.setValueAtTime(g, t0 + at);
+      o.type = type; o.frequency.setValueAtTime(f, t0 + at);
+      if (f2) o.frequency.exponentialRampToValueAtTime(f2, t0 + at + d);
+      a.gain.setValueAtTime(0.0001, t0 + at);
+      a.gain.exponentialRampToValueAtTime(g, t0 + at + 0.006);
       a.gain.exponentialRampToValueAtTime(0.0001, t0 + at + d);
-      o.connect(a).connect(AC.destination);
-      o.start(t0 + at); o.stop(t0 + at + d + 0.02);
+      o.connect(a).connect(out);
+      o.start(t0 + at); o.stop(t0 + at + d + 0.03);
     };
-    if (kind === 'turn') { tone(660, 0.12); tone(880, 0.2, 'sine', 0.05, 0.12); }
-    else if (kind === 'check') { tone(170, 0.05, 'square', 0.035); tone(170, 0.05, 'square', 0.035, 0.09); }
-    else if (kind === 'bet') { tone(1250, 0.04, 'triangle', 0.05); tone(1600, 0.05, 'triangle', 0.04, 0.05); }
-    else if (kind === 'fold') tone(210, 0.13, 'sine', 0.03);
-    else if (kind === 'card') tone(940, 0.03, 'triangle', 0.03);
-    else if (kind === 'win') { tone(523, 0.12); tone(659, 0.12, 'sine', 0.05, 0.1); tone(784, 0.24, 'sine', 0.05, 0.2); }
-    else if (kind === 'ping') tone(1040, 0.06, 'sine', 0.03);
+    const noise = (d, at, g, type, f, q = 1, f2) => {
+      const n = AC.createBufferSource(), flt = AC.createBiquadFilter(), a = AC.createGain();
+      n.buffer = NOISE;
+      flt.type = type; flt.Q.value = q; flt.frequency.setValueAtTime(f, t0 + at);
+      if (f2) flt.frequency.exponentialRampToValueAtTime(f2, t0 + at + d);
+      a.gain.setValueAtTime(0.0001, t0 + at);
+      a.gain.exponentialRampToValueAtTime(g, t0 + at + 0.004);
+      a.gain.exponentialRampToValueAtTime(0.0001, t0 + at + d);
+      n.connect(flt).connect(a).connect(out);
+      n.start(t0 + at, Math.random() * 0.5); n.stop(t0 + at + d + 0.03);
+    };
+    // one clay chip landing: a bright click with a short ringing body
+    const chip = (at, g = 1) => { noise(0.035, at, 0.16 * g, 'bandpass', 4200 + Math.random() * 900, 3); tone(2100 + Math.random() * 500, 0.05, at, 0.035 * g, 'triangle'); tone(880 + Math.random() * 120, 0.06, at, 0.02 * g, 'sine'); };
+    const knock = (at) => { tone(150, 0.09, at, 0.16, 'sine', 70); noise(0.03, at, 0.08, 'lowpass', 900); };
+
+    if (kind === 'bet') { chip(0); chip(0.055, 0.85); chip(0.12, 0.7); chip(0.17, 0.55); }
+    else if (kind === 'call') { chip(0); chip(0.07, 0.75); }
+    else if (kind === 'allin') { for (let i = 0; i < 9; i++) chip(i * 0.045 + Math.random() * 0.012, 1 - i * 0.07); tone(98, 0.5, 0, 0.07, 'sine', 62); }
+    else if (kind === 'check') { knock(0); knock(0.11); }
+    else if (kind === 'fold') { noise(0.22, 0, 0.07, 'bandpass', 2600, 0.7, 700); tone(190, 0.1, 0.12, 0.03, 'sine', 120); }
+    else if (kind === 'card') { noise(0.11, 0, 0.09, 'highpass', 2500, 0.7, 6000); noise(0.02, 0.09, 0.08, 'bandpass', 1800, 2); }
+    else if (kind === 'turn') { tone(784, 0.16, 0, 0.06); tone(1175, 0.3, 0.13, 0.06); }
+    else if (kind === 'win') { for (let i = 0; i < 12; i++) chip(i * 0.05 + Math.random() * 0.02, 0.9); [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.5, 0.05 + i * 0.09, 0.05, 'triangle')); }
+    else if (kind === 'ping') tone(1320, 0.12, 0, 0.035);
+    else if (kind === 'sad') [[311, 0], [294, 0.42], [277, 0.84], [262, 1.26]].forEach(([f, at], i) => tone(f, i === 3 ? 1.1 : 0.38, at, 0.07, 'sawtooth', i === 3 ? f * 0.86 : f * 0.97)); // wah wah wah waaah
   } catch { /* no audio */ }
 }
 
@@ -257,17 +283,17 @@ function renderHome(main, d) {
     ? el('section', { class: 'panel signin' }, el('h2', {}, 'Keep these stats'), el('p', { class: 'muted' }, 'You are playing as a guest, so your results live in this browser. Link a Google account and they follow you everywhere.'), (() => { const g = el('div', { id: 'gbtn' }); loadGoogle(g); return g; })())
     : null;
 
-  const rows = d.board.map((u) => ({ u, net: u.stats.cashOut - u.stats.buyIn + u.inPlay })).sort((a, b) => b.net - a.net);
-  const board = el('section', { class: 'panel' }, el('h2', {}, 'Leaderboard'));
-  if (rows.length < 2 && !st.hands) board.append(el('p', { class: 'empty' }, 'Everyone who plays at one of your tables shows up here.'));
+  const rows = [...d.board].sort((x, y) => y.vs.net - x.vs.net);
+  const board = el('section', { class: 'panel' }, el('h2', {}, 'Head to head'));
+  if (!rows.length) board.append(el('p', { class: 'empty' }, 'Everyone you play against shows up here with your record against them.'));
   else board.append(el('div', { class: 'scroll-x' }, el('table', { class: 'tbl' },
-    el('thead', {}, el('tr', {}, ['Player', 'Result', 'Sessions', 'Hands', 'Biggest pot'].map((x) => el('th', {}, x)))),
-    el('tbody', {}, rows.map(({ u, net: n }, i) => el('tr', { class: u.id === me.id ? 'me' : '' },
-      el('td', {}, `${i + 1}. ${u.name}`),
-      el('td', { class: n < 0 ? 'neg' : n > 0 ? 'pos' : '' }, life(n, true)),
-      el('td', {}, `${u.stats.sessionsWon}–${u.stats.sessions - u.stats.sessionsWon}`),
-      el('td', {}, u.stats.hands.toLocaleString()),
-      el('td', {}, life(u.stats.bigPot))))))));
+    el('thead', {}, el('tr', {}, ['Against', 'You are', 'Hands won–lost', 'Hands together'].map((x) => el('th', {}, x)))),
+    el('tbody', {}, rows.map((u) => el('tr', {},
+      el('td', {}, u.name),
+      el('td', { class: u.vs.net < 0 ? 'neg' : u.vs.net > 0 ? 'pos' : '' }, life(u.vs.net, true)),
+      el('td', {}, `${u.vs.w}–${u.vs.l}`),
+      el('td', {}, u.vs.hands.toLocaleString())))))),
+  el('p', { class: 'muted', style: 'margin:10px 0 0;font-size:12.5px' }, 'Private: each record is visible only to you and that player.'));
 
   const sessions = el('section', { class: 'panel' }, el('h2', {}, 'Recent sessions'));
   if (!d.sessions.length) sessions.append(el('p', { class: 'empty' }, 'When the host ends a session, the results are filed here.'));
@@ -430,10 +456,36 @@ function onState(s) {
 }
 
 function cue(e, s) {
-  if (e.k === 'act') sfx(e.a === 'fold' ? 'fold' : e.a === 'check' ? 'check' : 'bet');
+  if (e.k === 'act') sfx(e.a === 'fold' ? 'fold' : e.a === 'check' ? 'check' : e.allIn ? 'allin' : e.a === 'call' ? 'call' : 'bet');
   else if (e.k === 'deal' || e.k === 'board') sfx('card');
   else if (e.k === 'win' && e.seat === s.me.seat) sfx('win');
   else if (e.k === 'req' && s.me.host) sfx('ping');
+  else if (e.k === 'beat') roast(s.seats[e.seat]?.name || 'Someone', e.desc, s.seats[e.by]?.name || 'the river', s.cfg);
+}
+
+const ROASTS = ['Thoughts and prayers.', 'The deck was sealed. This one is on you.', 'Pain. Verified pain.', 'That is poker, baby.', 'Rebuy button is bottom right.'];
+/** Bad beat: a few seconds of public humiliation in the middle of the table. */
+function roast(loser, desc, winner, cfg) {
+  if (!cfg.beatFx) return;
+  document.querySelector('.beat')?.remove();
+  let media = null;
+  const url = cfg.beatUrl;
+  if (url && url.startsWith('https://')) {
+    media = /\.(mp4|webm)(\?|#|$)/i.test(url)
+      ? el('video', { src: url, autoplay: true, loop: true, playsinline: true })
+      : el('img', { src: url, alt: '', referrerpolicy: 'no-referrer' });
+    if (media.tagName === 'VIDEO') media.muted = !App.prefs.sound;
+    media.addEventListener('error', () => media.remove());
+  }
+  const box = el('div', { class: 'beat', role: 'status' },
+    media,
+    el('div', { class: 'stamp' }, 'Bad beat'),
+    el('div', { class: 'who' }, `${loser}'s ${desc.toLowerCase()} just lost to ${winner}.`),
+    el('div', { class: 'quip' }, ROASTS[Math.floor(Math.random() * ROASTS.length)]));
+  $('#felt').append(box);
+  $('#felt').classList.add('shake');
+  if (!media || media.tagName !== 'VIDEO') sfx('sad');
+  setTimeout(() => { box.remove(); $('#felt').classList.remove('shake'); }, 5600);
 }
 
 function renderTable(s) {
@@ -441,6 +493,9 @@ function renderTable(s) {
   $('#tName').textContent = s.table.name;
   const money = (v) => (c.cents ? '$' + (v / 100).toFixed(2) : v.toLocaleString());
   $('#tStakes').textContent = `${c.variant === 'plo' ? 'PLO' : 'NLH'} ${money(c.sb)}/${money(c.bb)}${c.ante ? ` · ante ${money(c.ante)}` : ''}${s.table.bombNext ? ' · bomb pot next' : ''}`;
+  const pb = $('#pauseBtn');
+  pb.hidden = !(s.me.host && s.table.running);
+  pb.textContent = s.table.paused ? 'Resume' : 'Pause';
   renderSeats(s);
   renderMid(s);
   renderReqs(s);
@@ -619,8 +674,11 @@ function renderMid(s) {
   const n = $('#note');
   n.replaceChildren();
   n.classList.toggle('low', !!h);
+  n.classList.remove('vote');
+  $('#felt').classList.toggle('voting', !!h?.vote);
   if (h?.vote) {
     const mine = s.me.seat in h.vote.v, voted = mine && h.vote.v[s.me.seat] !== null;
+    n.classList.add('vote');
     n.append(el('div', { class: 'ask' }, 'Run it twice?'));
     if (mine && !voted) n.append(el('div', { class: 'yn' }, el('button', { class: 'btn', type: 'button', onclick: () => send({ t: 'rit', yes: true }) }, 'Yes, twice'), el('button', { class: 'btn ghost', type: 'button', onclick: () => send({ t: 'rit', yes: false }) }, 'No, once')));
     else n.append(el('div', { class: 'sub' }, mine ? 'Waiting for the other player…' : 'The all-in players are deciding.'));
@@ -678,6 +736,7 @@ function renderHud(s) {
     const away = mine.out || mine.sitNext;
     ctl.push(['sit', away ? 'I’m back' : 'Sit out next hand', away]);
     if (c.straddle) ctl.push(['straddle', 'Straddle', mine.straddle]);
+    if (h && mine.inHand && !mine.folded && h.phase !== 'done' && c.showLive && mine.desc === undefined && (T.shown[h.no] || 0) !== (1 << (mine.cards || []).length) - 1) ctl.push(['show', 'Show a card', false]);
     ctl.push(['chips', mine.stack === 0 && !mine.inHand ? 'Rebuy' : 'Add chips', false]);
     ctl.push(['leave', mine.leaving ? 'Leaving after this hand' : 'Stand up', false]);
   }
@@ -687,6 +746,7 @@ function renderHud(s) {
     $('#seatctl').replaceChildren(...ctl.map(([k, label, on]) => el('button', { class: 'sc', type: 'button', 'aria-pressed': k === 'sit' || k === 'straddle' ? String(!!on) : null, onclick: () => {
       if (k === 'sit') send({ t: 'sitout', v: !on });
       else if (k === 'straddle') send({ t: 'straddle', v: !on });
+      else if (k === 'show') showCardModal();
       else if (k === 'chips') chipsModal();
       else if (k === 'leave') leaveModal();
     } }, label)));
@@ -733,9 +793,14 @@ function renderHud(s) {
       amt.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); act('raise', App.raiseTo); } });
       go.addEventListener('click', () => act('raise', App.raiseTo));
       const presets = [['Min', my.min], ['½ pot', potTo(0.5)], ['¾ pot', potTo(0.75)], ['Pot', potTo(1)], [c.variant === 'plo' ? 'Max' : 'All in', my.max]];
+      const step = c.bb; // one big blind per press
       box.append(el('div', { class: 'sizing' },
         el('div', { class: 'presets' }, presets.map(([label, v]) => el('button', { type: 'button', onclick: () => set(v) }, label))),
-        el('div', { class: 'amt' }, range, amt)));
+        el('div', { class: 'amt' },
+          el('button', { class: 'stepb', type: 'button', 'aria-label': 'Smaller bet, one big blind', onclick: () => set(App.raiseTo - step) }, '−'),
+          range,
+          el('button', { class: 'stepb', type: 'button', 'aria-label': 'Bigger bet, one big blind', onclick: () => set(App.raiseTo + step) }, '+'),
+          amt)));
       const row = el('div', { class: 'abtns' });
       if (!my.canCheck) row.append(el('button', { class: 'ab stop', type: 'button', onclick: () => act('fold') }, 'Fold', el('kbd', {}, 'F')));
       row.append(my.canCheck ? el('button', { class: 'ab go', type: 'button', onclick: () => act('check') }, 'Check', el('kbd', {}, 'C'))
@@ -838,7 +903,7 @@ $('#inviteBtn').addEventListener('click', () => copy(location.origin + '/t/' + A
 
 function seatClick(i) {
   const s = App.st, d = s.seats[i];
-  if (d) { if (s.me.host) playerModal(i); return; }
+  if (d) { if (s.me.host || d.uid !== s.me.uid) playerModal(i); return; }
   if (s.me.seat >= 0) return;
   if (s.me.req) return toast('Your request is with the host.');
   const c = s.cfg;
@@ -857,6 +922,20 @@ function seatClick(i) {
   field(`Buy-in (${fmtChips(c.minBuyIn)} to ${fmtChips(c.maxBuyIn)})`, amt, 'seatAmount'),
   el('p', {}, direct ? 'Your buy-in goes on the ledger and counts toward your lifetime results.' : 'The host approves each buy-in. It then goes on the ledger and counts toward your lifetime results.'),
   el('div', { class: 'foot' }, el('button', { class: 'btn', type: 'submit' }, direct ? 'Sit down' : 'Ask to sit'))));
+}
+
+/** Turn one or both of your cards face up for the whole table, while the hand is still going. */
+function showCardModal() {
+  const s = App.st, h = s.hand, mine = s.seats[s.me.seat];
+  if (!h || !mine?.cards) return;
+  const shown = T.shown[h.no] || 0, full = (1 << mine.cards.length) - 1;
+  const show = (mask) => { T.shown[h.no] = (T.shown[h.no] || 0) | mask; send({ t: 'show', mask }); closeModal(); T.sigC = ''; renderHud(App.st); };
+  modal('Show a card', [
+    el('p', {}, 'Everyone at the table sees it straight away, and it stays face up for the rest of the hand.'),
+    el('div', { class: 'foot', style: 'justify-content:flex-start' },
+      mine.cards.map((cd, k) => (cd && !((shown >> k) & 1) ? el('button', { class: 'btn ghost', type: 'button', onclick: () => show(1 << k) }, 'Show ' + cardText(cd)) : null)),
+      el('button', { class: 'btn', type: 'button', onclick: () => show(full) }, 'Show my whole hand')),
+  ]);
 }
 
 function chipsModal() {
@@ -887,19 +966,36 @@ function leaveModal() {
   ]);
 }
 
-function playerModal(i) {
-  const s = App.st, d = s.seats[i];
-  const stack = el('input', { type: 'text', inputmode: 'decimal', value: fromUnits(d.stack + (d.pend || 0)) });
-  const hostAct = (o) => { send({ t: 'host', uid: d.uid, ...o }); closeModal(); };
-  modal(d.name, [
-    el('p', {}, `Stack ${fmtChips(d.stack)}${d.pend ? ` (${d.pend > 0 ? '+' : '−'}${fmtChips(Math.abs(d.pend))} after this hand)` : ''}. Chips you add count as a buy-in for them; chips you remove count as a cash-out.`),
-    el('form', { class: 'row2', style: 'align-items:end', onsubmit: (e) => { e.preventDefault(); const v = toUnits(stack.value); if (!(v >= 0)) return toast('Enter a stack size.', 'bad'); hostAct({ a: 'stack', v }); } },
-      field('Set stack to', stack, 'setStack'), el('button', { class: 'btn', type: 'submit' }, 'Update stack')),
-    el('div', { class: 'foot' },
-      d.uid !== s.me.uid ? el('button', { class: 'btn ghost', type: 'button', onclick: () => hostAct({ a: 'transfer' }) }, 'Make host') : null,
-      !d.out ? el('button', { class: 'btn ghost', type: 'button', onclick: () => hostAct({ a: 'away' }) }, 'Sit them out') : null,
-      el('button', { class: 'btn danger', type: 'button', onclick: () => hostAct({ a: 'kick' }) }, 'Remove from table')),
-  ]);
+async function playerModal(i) {
+  const s = App.st, d = s.seats[i], host = s.me.host, self = d.uid === s.me.uid;
+  const body = [];
+  if (!self) {
+    // your record against this player; nobody else can see it
+    let vs = null;
+    try { vs = (await api('/api/vs/' + d.uid)).vs; } catch { /* shown as unavailable */ }
+    const tile = (v, label, cls) => el('div', { class: 'tile' }, el('b', { class: cls || '' }, v), el('span', {}, label));
+    body.push(vs && vs.hands
+      ? el('div', { class: 'tiles' },
+        tile(life(vs.net, true), vs.net < 0 ? 'you are down against them' : 'you are up against them', vs.net < 0 ? 'neg' : vs.net > 0 ? 'pos' : ''),
+        tile(`${vs.w}–${vs.l}`, 'hands you won–lost to each other'),
+        tile(vs.hands.toLocaleString(), 'hands at the same table'))
+      : el('p', {}, vs ? 'You have not played a hand against each other yet.' : 'Your record against them is not available right now.'),
+    el('p', {}, 'Only you and ' + d.name + ' can see your record against each other.'));
+  }
+  if (host) {
+    const stack = el('input', { type: 'text', inputmode: 'decimal', value: fromUnits(d.stack + (d.pend || 0)) });
+    const hostAct = (o) => { send({ t: 'host', uid: d.uid, ...o }); closeModal(); };
+    body.push(
+      el('h4', {}, 'Host tools'),
+      el('p', {}, `Stack ${fmtChips(d.stack)}${d.pend ? ` (${d.pend > 0 ? '+' : '−'}${fmtChips(Math.abs(d.pend))} after this hand)` : ''}. Chips you add count as a buy-in for them; chips you remove count as a cash-out.`),
+      el('form', { class: 'row2', style: 'align-items:end', onsubmit: (e) => { e.preventDefault(); const v = toUnits(stack.value); if (!(v >= 0)) return toast('Enter a stack size.', 'bad'); hostAct({ a: 'stack', v }); } },
+        field('Set stack to', stack, 'setStack'), el('button', { class: 'btn', type: 'submit' }, 'Update stack')),
+      el('div', { class: 'foot' },
+        !self ? el('button', { class: 'btn ghost', type: 'button', onclick: () => hostAct({ a: 'transfer' }) }, 'Make host') : null,
+        !d.out ? el('button', { class: 'btn ghost', type: 'button', onclick: () => hostAct({ a: 'away' }) }, 'Sit them out') : null,
+        el('button', { class: 'btn danger', type: 'button', onclick: () => hostAct({ a: 'kick' }) }, 'Remove from table')));
+  }
+  modal(d.name, body);
 }
 
 function settle(rows) {
@@ -965,10 +1061,13 @@ const FIELDS = [
   ['rit', 'Run it twice', 'select', [['no', 'Off'], ['ask', 'Ask the all-in players'], ['always', 'Always']]],
   ['rabbit', 'Rabbit hunting: after a fold, players can peek at the cards that would have come', 'bool'],
   ['autoMuck', 'Beaten hands are mucked at showdown instead of shown', 'bool'],
+  ['showLive', 'Players still in a hand may turn a card face up before it ends', 'bool'],
   ['h', 'Extras'],
   ['bombFreq', 'Bomb pot every N hands (0 = only when the host calls one)', 'int'], ['bombAnte', 'Bomb pot ante, in big blinds', 'int'],
   ['bombDouble', 'Bomb pots are dealt with two boards', 'bool'],
   ['bounty72', '7-2 bounty: each player pays this when 7-2 wins (0 = off)', 'chips'],
+  ['beatFx', 'Roast bad beats: when three of a kind or better loses at showdown, the whole table hears about it', 'bool'],
+  ['beatUrl', 'Bad beat meme to play: an https link to a GIF or MP4 (optional)', 'text'],
   ['cents', 'Count in dollars and cents (100 chips = $1.00)', 'bool'],
 ];
 
@@ -992,6 +1091,12 @@ function optionsModal(tab = 'game') {
         grid.push(el('label', { class: 'check' }, inputs[key], el('span', {}, label + (locked && host ? ' — end the session to switch' : ''))));
         continue;
       }
+      if (kind === 'text') {
+        flush();
+        inputs[key] = el('input', { type: 'text', inputmode: 'url', maxlength: 300, placeholder: 'https://…', value: c[key] || '', disabled: !host });
+        grid.push(field(label, inputs[key], 'cfg-' + key));
+        continue;
+      }
       if (kind === 'select') inputs[key] = el('select', { disabled: !host }, options.map(([v, t]) => el('option', { value: v, selected: c[key] === v }, t)));
       else inputs[key] = el('input', { type: 'text', inputmode: kind === 'chips' ? 'decimal' : 'numeric', value: kind === 'chips' ? fromUnits(c[key]) : String(c[key]), disabled: !host });
       pair.push(field(label, inputs[key], 'cfg-' + key));
@@ -1006,8 +1111,9 @@ function optionsModal(tab = 'game') {
         const i = inputs[key];
         // amounts are read in the unit the form is being saved in: dollars if "cents" is ticked
         const money = (str) => { const n = parseFloat(String(str).replace(/[$,\s]/g, '')); return Number.isFinite(n) ? Math.round(inputs.cents.checked ? n * 100 : n) : NaN; };
-        cfg[key] = kind === 'bool' ? i.checked : kind === 'select' ? i.value : kind === 'chips' ? money(i.value) : parseInt(i.value, 10);
-        if (kind !== 'bool' && kind !== 'select' && !Number.isFinite(cfg[key])) { i.focus(); return toast('That needs a number.', 'bad'); }
+        cfg[key] = kind === 'bool' ? i.checked : kind === 'select' || kind === 'text' ? i.value : kind === 'chips' ? money(i.value) : parseInt(i.value, 10);
+        if (kind === 'text' && i.value.trim() && !/^https:\/\/\S+$/.test(i.value.trim())) { i.focus(); return toast('The meme link has to start with https://', 'bad'); }
+        if (kind !== 'bool' && kind !== 'select' && kind !== 'text' && !Number.isFinite(cfg[key])) { i.focus(); return toast('That needs a number.', 'bad'); }
       }
       send({ t: 'host', a: 'settings', cfg });
       closeModal();
@@ -1024,7 +1130,8 @@ function optionsModal(tab = 'game') {
       return el('label', { class: 'check' }, i, el('span', {}, label));
     };
     body.push(pref('four', 'Four-colour deck (blue diamonds, green clubs)'), pref('bb', 'Show every amount in big blinds'), pref('sound', 'Sounds'), pref('keys', 'Keyboard shortcuts: F fold, C check or call, R raise'),
-      el('p', {}, 'These only change what you see on this device.'));
+      el('p', {}, 'These only change what you see on this device.'),
+      el('div', { class: 'foot', style: 'justify-content:flex-start' }, el('button', { class: 'btn ghost', type: 'button', onclick: () => { closeModal(); roast('Somebody', 'Three of a kind, Jacks', 'a runner-runner flush', { ...s.cfg, beatFx: true }); } }, 'Preview the bad beat roast')));
   } else {
     const name = el('input', { type: 'text', maxlength: 20, value: s.table.name });
     const h = (a, extra) => { send({ t: 'host', a, ...extra }); closeModal(); };
@@ -1039,6 +1146,7 @@ function optionsModal(tab = 'game') {
   modal('Options', body, { wide: tab === 'game' });
 }
 $('#optBtn').addEventListener('click', () => optionsModal());
+$('#pauseBtn').addEventListener('click', () => send({ t: 'host', a: App.st?.table.paused ? 'resume' : 'pause' }));
 
 function fairModal() {
   const p = App.proof, st = fairStatus(), t = App.tally;

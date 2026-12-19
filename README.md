@@ -7,7 +7,9 @@ sealed before the deal, cut by the players, and checked by each player's own bro
 - No-Limit Hold'em and Pot-Limit Omaha, 2 to 10 seats
 - Host controls: blinds, antes, straddle, buy-in limits, seat approval, shot clock and time bank,
   run it twice, rabbit hunting, bomb pots (one or two boards), 7-2 bounty, dollars-and-cents mode
-- Ledger with settle-up suggestions, hand log, chat, per-player stats, leaderboard, session history
+- Ledger with settle-up suggestions, hand log, chat, per-player stats, session history
+- Private head-to-head records: click a player to see your record against them; only the two of you can see it
+- Show one or both cards during or after a hand, and an optional bad beat roast (with your own GIF or MP4 link)
 - One small Node server, no build step, one dependency for WebSockets (`ws`) and one optional for Postgres (`pg`)
 
 ## Run it
@@ -21,7 +23,7 @@ With no configuration it runs in guest mode: anyone picks a name, and stats foll
 That is enough to try it. Open the link in two browser windows and play yourself.
 
 ```bash
-npm test           # 26 tests: engine, 6,000-hand fuzz, fairness maths, bots over real WebSockets
+npm test           # 27 tests: engine, 6,000-hand fuzz, fairness maths, bots over real WebSockets
 npm run audit      # statistical audit of the shuffle (see below)
 ```
 

@@ -8,6 +8,8 @@
 
 import { bestHand, describeScore, describeHolding } from '../shared/cards.js';
 
+const P5 = 13 ** 5; // score / P5 = hand category (3 = three of a kind)
+
 export class Hand {
   constructor(o) {
     this.no = o.no;
@@ -405,6 +407,18 @@ export class Hand {
     this.toAct = -1;
     this.pots = pots.map((pot) => ({ v: pot.v, e: pot.e.map((i) => this.p[i].seat) }));
     this.result = { fold: false, wins };
+    // Bad beat: someone tabled three of a kind or better and still won nothing.
+    let beat = null;
+    for (const p of live) {
+      if (p.won > 0 || !p.show) continue;
+      const best = Math.max(...p.scores);
+      if (Math.floor(best / P5) >= 3 && (!beat || best > beat.score)) beat = { seat: p.seat, score: best };
+    }
+    const winner = wins.find((w) => w.pot === 0);
+    if (beat && winner) {
+      this.result.beat = { seat: beat.seat, by: winner.seat, desc: describeScore(beat.score), over: winner.desc };
+      this.events.push({ k: 'beat', ...this.result.beat });
+    }
     this.payBounty();
     this.stage = 'done';
   }
@@ -446,10 +460,10 @@ export class Hand {
     return true;
   }
 
-  /** A player turns over some of their own cards once the hand is over. mask bit k = hole card k. */
-  showVoluntarily(idx, mask) {
-    if (this.stage !== 'done') return false;
+  /** A player turns over some of their own cards: after the hand, or during it if the table allows. mask bit k = hole card k. */
+  showVoluntarily(idx, mask, duringHand) {
     const p = this.p[idx];
+    if (this.stage !== 'done' && (!duringHand || p.folded)) return false; // mid-hand: only a live hand can be exposed
     const before = p.shown;
     p.shown |= mask & ((1 << this.nHole) - 1);
     return p.shown !== before;

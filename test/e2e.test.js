@@ -197,7 +197,22 @@ test('six bots play 60+ hands: no leaks, every card verifies, chips and lifetime
   assert.equal(me.reduce((s, u) => s + u.stats.cashOut - u.stats.buyIn, 0), 0, 'lifetime nets sum to zero');
   assert.ok(me.every((u) => u.stats.hands > 20 && u.stats.sessions === 1 && u.inPlay === 0));
   assert.equal(me.reduce((s, u) => s + u.stats.sessionsWon, 0) > 0, true);
-  assert.equal(homes[0].body.board.length, 6);
+  // head-to-head: you see your record against each table mate, never their lifetime totals
+  assert.equal(homes[0].body.board.length, 5);
+  assert.ok(homes[0].body.board.every((r) => r.stats === undefined && r.vs && r.vs.hands > 0));
+  for (let i = 0; i < bots.length; i++) {
+    let sum = 0;
+    for (const r of homes[i].body.board) {
+      const j = bots.findIndex((b) => b.uid === r.id);
+      const back = homes[j].body.board.find((x) => x.id === bots[i].uid).vs;
+      assert.equal(r.vs.net, -back.net, 'what I won from you is what you lost to me');
+      assert.equal(r.vs.w, back.l);
+      sum += r.vs.net;
+    }
+    assert.ok(Math.abs(sum - (me[i].stats.cashOut - me[i].stats.buyIn)) <= 2000, `records against everyone add up to my result (${sum} vs ${me[i].stats.cashOut - me[i].stats.buyIn})`);
+  }
+  const one = await bots[0].api('/api/vs/' + bots[1].uid);
+  assert.deepEqual(one.body.vs, homes[0].body.board.find((x) => x.id === bots[1].uid).vs);
   assert.equal(homes[0].body.sessions.length, 1);
   assert.equal(homes[0].body.sessions[0].players.reduce((s, p) => s + p.net, 0), 0);
   assert.equal(homes[0].body.tables.length, 1);

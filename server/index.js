@@ -47,6 +47,14 @@ export async function createApp(env = process.env, opts = {}) {
     return (uid && db.users[uid]) || null;
   };
 
+  /** One player's record against another, from the first player's side. Only ever sent to that first player. */
+  function versus(me, other) {
+    const mine = me < other;
+    const r = (db.h2h || {})[mine ? me + '|' + other : other + '|' + me];
+    if (!r) return { net: 0, hands: 0, w: 0, l: 0 };
+    return mine ? { net: r.net, hands: r.hands, w: r.w, l: r.l } : { net: -r.net, hands: r.hands, w: r.l, l: r.w };
+  }
+
   /** Everything the lobby shows for one user. "Friends" = anyone who has opened one of your tables. */
   function home(user) {
     const mine = [...app.tables.values()].filter((t) => t.members[user.id] || t.ownerUid === user.id);
@@ -55,11 +63,13 @@ export async function createApp(env = process.env, opts = {}) {
     const inPlay = {};
     for (const t of app.tables.values()) for (const s of t.seats) if (s) inPlay[s.uid] = (inPlay[s.uid] || 0) + t.cu(s.stack);
     const row = (u) => ({ id: u.id, name: u.name, pic: u.pic, guest: u.guest, stats: u.stats, inPlay: inPlay[u.id] || 0 });
+    // Other people's lifetime numbers stay private: for each of them you get only your own record against them.
+    const rival = (u) => ({ id: u.id, name: u.name, pic: u.pic, vs: versus(user.id, u.id) });
     const tableIds = new Set(mine.map((t) => t.id));
     return {
       me: { ...row(user), email: user.email },
       tables: mine.sort((a, b) => b.lastActive - a.lastActive).map((t) => t.summary()),
-      board: [...friends].map((id) => db.users[id]).filter(Boolean).map(row),
+      board: [...friends].filter((id) => id !== user.id).map((id) => db.users[id]).filter(Boolean).map(rival),
       sessions: db.sessions.filter((s) => tableIds.has(s.table) || s.players.some((p) => p.uid === user.id)).slice(-25).reverse(),
       audit: db.audit,
     };
@@ -114,6 +124,13 @@ export async function createApp(env = process.env, opts = {}) {
       user.seen = Date.now();
 
       if (p === '/api/home') return send(200, home(user));
+
+      const vs = p.match(/^\/api\/vs\/([\w-]+)$/);
+      if (vs) {
+        const other = db.users[vs[1]];
+        if (!other) return send(404, { error: 'Player not found.' });
+        return send(200, { id: other.id, name: other.name, pic: other.pic, vs: versus(user.id, other.id) });
+      }
 
       if (p === '/api/tables' && req.method === 'POST') {
         const body = await readBody(req);

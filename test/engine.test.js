@@ -158,6 +158,21 @@ test('pot limit caps the raise at the size of the pot', () => {
   assert.equal(L.min, 20);
 });
 
+test('bad beat: trips shown down and beaten is flagged; a card can be exposed mid-hand only by a live hand', () => {
+  const h = rigged({ players: players([1000, 1000, 1000]), button: 2, autoMuck: false }, [C('Jh Jd'), C('As Ks'), C('7c 2d')], C('Jc 9s 4s 3d 2s'));
+  h.start(); // seat 0 flops trip jacks, seat 1 rivers the flush
+  assert.equal(h.showVoluntarily(bySeat(h, 0), 1, false), false, 'not allowed mid-hand unless the table permits it');
+  assert.equal(h.showVoluntarily(bySeat(h, 0), 1, true), true);
+  assert.equal(h.p[bySeat(h, 0)].shown, 1);
+  act(h, 2, 'fold');
+  assert.equal(h.showVoluntarily(bySeat(h, 2), 1, true), false, 'a folded hand stays dead');
+  act(h, 0, 'call'); act(h, 1, 'check'); run(h);
+  while (h.stage !== 'done') { act(h, 0, 'check'); act(h, 1, 'check'); run(h); }
+  assert.deepEqual({ seat: h.result.beat.seat, by: h.result.beat.by }, { seat: 0, by: 1 });
+  assert.equal(h.result.beat.desc, 'Three of a kind, Jacks');
+  assert.ok(h.result.beat.over.startsWith('Flush'));
+});
+
 // ------------------------------------------------------------------ fuzz
 
 function rng32(seed) {

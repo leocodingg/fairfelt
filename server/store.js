@@ -17,6 +17,7 @@ const empty = () => ({
   google: {},
   tables: {},
   sessions: [],
+  h2h: {}, // 'uidA|uidB' (sorted) -> record from uidA's side; shown only to those two players
   audit: { cards: new Array(52).fill(0), nlh: 0, pairs: 0, suited: 0, aces: 0 },
 });
 
