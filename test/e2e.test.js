@@ -146,7 +146,7 @@ test('six bots play 60+ hands: no leaks, every card verifies, chips and lifetime
 
   // chips on the table + cashed out == bought in, at any moment between hands
   Bot.frozen = true; // no rebuys while we compare before/after the restart
-  host.send({ t: 'host', a: 'pause' });
+  host.send({ t: 'host', a: 'pause', after: true });
   await until(() => !host.state.hand && !host.state.table.shuffling, 20000, 'pause');
   await sleep(700); // let any busted bot finish its rebuy
   const led = host.state.ledger;
@@ -375,6 +375,8 @@ test('username and password accounts: create, sign in anywhere, wrong password, 
 /** Heads-up bots bust each other faster than their own rebuy logic notices: keep everyone in chips. */
 const keepFed = (t, bots, amount) => setInterval(() => {
   for (const x of bots) { const i = t.seatOf(x.uid), st = t.seats[i]; if (st && st.stack === 0 && !st.pending && !t.inHand(i)) x.send({ t: 'chips', amount }); }
+  // a bust in a two-player game waits for the host: press resume once everyone has chips again
+  if (t.shortPause && t.eligible().length >= 2) bots.find((x) => x.uid === t.ownerUid)?.send({ t: 'host', a: 'resume' });
 }, 40).unref();
 
 test('for the record or just for fun: everyone must agree, and only counted hands reach lifetime stats', async () => {
@@ -391,7 +393,7 @@ test('for the record or just for fun: everyone must agree, and only counted hand
   const net = (x) => { const st = users[x.uid].stats, i = t.seatOf(x.uid); return st.cashOut - st.buyIn + (t.ranked && i >= 0 ? t.cu(t.seats[i].stack) : 0); };
   const feeder = keepFed(t, [a, b, c], 500);
   const quiet = () => until(() => !t.hand && !t.pending, 20000, 'between hands');
-  const stop = async () => { a.send({ t: 'host', a: 'pause' }); await quiet(); };
+  const stop = async () => { a.send({ t: 'host', a: 'pause', after: true }); await quiet(); };
   const played = () => t.ledger[a.uid].hands;
   const go = (n) => { const from = played(); a.send({ t: 'host', a: 'resume' }); return until(() => played() >= from + n, 30000, n + ' more hands'); };
 
@@ -497,7 +499,7 @@ test('resetting stats: your own, or everyone as the admin, even with chips on a 
   a.send({ t: 'host', a: 'start' });
   await until(() => users[a.uid].stats.hands >= 5, 30000, 'five hands');
   clearInterval(feeder);
-  a.send({ t: 'host', a: 'pause' });
+  a.send({ t: 'host', a: 'pause', after: true });
   await until(() => !t.hand && !t.pending, 20000, 'between hands');
   assert.ok(users[a.uid].stats.hands >= 5);
   assert.ok(Object.keys(srv.app.db.h2h).length === 1);
@@ -542,7 +544,7 @@ test('deleting a table: the host closes it for everyone, a guest of the table on
   await until(() => users[a.uid].stats.hands >= 3, 30000, 'three hands');
   await until(() => t.hand && t.hand.stage !== 'done', 10000, 'a hand in progress');
   assert.equal((await del(a, tid)).status, 400, 'not in the middle of a hand');
-  a.send({ t: 'host', a: 'pause' });
+  a.send({ t: 'host', a: 'pause', after: true });
   await until(() => !t.hand && !t.pending, 20000, 'between hands');
   clearInterval(feeder);
   assert.equal((await del(b, tid)).status, 400, 'a seated guest has to stand up before dropping the table');
@@ -570,6 +572,109 @@ test('deleting a table: the host closes it for everyone, a guest of the table on
   assert.equal((await b.api('/api/home')).body.tables.length, 0);
   assert.equal((await a.api('/api/home')).body.tables.length, 1);
   a.ws.terminate();
+  await srv.close();
+});
+
+test('pause stops the clock at once; a bust waits for the host; requests can be approved for a different amount', async () => {
+  const srv = await boot({ ALLOW_GUESTS: 'true' });
+  const [a, b] = await Promise.all(['Ann', 'Bob'].map(async (n) => { const x = new Bot(srv, n); await x.login(); return x; }));
+  const tid = (await a.api('/api/tables', { settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 5000, decisionTime: 5, timeBanks: 0, showdownTime: 2, approval: true, rit: 'no', rabbit: true } })).body.id;
+  const t = srv.app.tables.get(tid);
+  await a.connect(tid); await b.connect(tid);
+  await until(() => a.state && b.state);
+  a.autoApprove = false;
+  a.play = () => {}; b.play = () => {}; // nobody acts on their own in this test
+
+  // Bob asks for 500; the host seats him with 300 instead
+  a.send({ t: 'seat', seat: 0, amount: 500 }); b.send({ t: 'seat', seat: 1, amount: 500 });
+  await until(() => a.state.reqs.length === 1, 3000, 'seat request');
+  a.send({ t: 'host', a: 'approve', uid: b.uid, amount: 300 });
+  await until(() => b.seat === 1, 3000, 'Bob seated');
+  assert.equal(t.seats[1].stack, 300);
+  assert.equal(t.ledger[b.uid].in, 300, 'the ledger records what the host approved');
+
+  // pause in the middle of a hand: the clock stops where it is and nobody can act
+  a.send({ t: 'host', a: 'start' });
+  await until(() => a.state.hand && a.state.hand.turn && a.state.hand.turn.deadline > 0, 5000, 'someone is on the clock');
+  const actor = a.state.hand.toAct === a.seat ? a : b;
+  await sleep(600);
+  a.send({ t: 'host', a: 'pause' });
+  await until(() => a.state.table.paused && a.state.hand.turn.left > 0, 3000, 'frozen');
+  const left = a.state.hand.turn.left;
+  assert.equal(a.state.hand.turn.deadline, 0, 'no running deadline while paused');
+  assert.ok(left > 3000 && left < 4700, 'the time already used is kept: ' + left);
+  await sleep(5600); // longer than the whole decision time
+  assert.ok(t.hand && t.hand.stage === 'betting' && t.hand.p[t.hand.toAct].seat === actor.seat, 'nobody was timed out while paused');
+  assert.equal(a.state.hand.turn.left, left);
+  actor.send({ t: 'act', a: 'fold' });
+  await until(() => actor.errors.includes('The game is paused.'), 2000, 'acting is refused while paused');
+  assert.equal(t.hand.stage, 'betting');
+
+  // resume: the clock carries on with what was left, then runs out
+  const at = Date.now();
+  a.send({ t: 'host', a: 'resume' });
+  await until(() => a.state.hand && a.state.hand.turn && a.state.hand.turn.deadline > 0, 3000, 'clock running again');
+  assert.ok(Math.abs(a.state.hand.turn.deadline - (at + left)) < 400, 'resumes with the time that was left');
+
+  // heads-up all-in: the loser busts, and the table waits for the host instead of dealing when chips arrive
+  await until(() => (t.ledger[a.uid].hands || 0) >= 1, 15000, 'that hand ends');
+  a.send({ t: 'host', a: 'pause', after: true });
+  await until(() => !t.hand && !t.pending && t.paused, 15000, 'between hands');
+  for (const x of [a, b]) x.play = function (m) { const h = m.hand; if (h && h.toAct === m.me.seat && m.my && m.my.toCall !== undefined) { const k = h.no + ':' + h.phase + ':' + h.cur; if (this.k !== k) { this.k = k; this.send(m.my.canRaise ? { t: 'act', a: 'raise', v: m.my.max } : { t: 'act', a: m.my.toCall ? 'call' : 'check' }); } } };
+  a.send({ t: 'host', a: 'resume' });
+  await until(() => t.shortPause === true, 20000, 'someone busted and the table is waiting');
+  assert.equal(t.paused, true);
+  const bust = t.seats[0].stack === 0 ? a : b;
+  assert.equal(t.seats[t.seatOf(bust.uid)].stack, 0);
+  // chips arrive (a rebuy the host approves for a different amount): still no new hand until the host says so
+  const no = t.handNo;
+  if (bust === a) a.send({ t: 'chips', amount: 400 });
+  else { b.send({ t: 'chips', amount: 200 }); await until(() => a.state.reqs.length === 1, 3000, 'rebuy request'); a.send({ t: 'host', a: 'approve', uid: b.uid, amount: 400 }); }
+  await until(() => t.seats[t.seatOf(bust.uid)].stack === 400, 3000, 'chips added');
+  // the host edits a stack while everything waits
+  const other = bust === a ? b : a;
+  a.send({ t: 'host', a: 'stack', uid: other.uid, v: 400 });
+  await until(() => t.seats[t.seatOf(other.uid)].stack === 400, 3000, 'stack edited');
+  await sleep(700);
+  assert.equal(t.handNo, no, 'no hand was dealt while the host was editing');
+  assert.equal(t.hand, null);
+  assert.equal(a.state.table.short, true);
+  a.send({ t: 'host', a: 'resume' });
+  await until(() => t.handNo > no, 5000, 'the host resumed and the next hand was dealt');
+  assert.equal(t.shortPause, false);
+  a.ws.terminate(); b.ws.terminate();
+  await srv.close();
+});
+
+test('a rabbit hunt stays on the table long enough to read', async () => {
+  assert.equal(TIMING.rabbitHold, 4000, 'four seconds from the moment the cards are turned');
+  const saved = { foldHold: TIMING.foldHold, rabbitHold: TIMING.rabbitHold };
+  Object.assign(TIMING, { foldHold: 10000, rabbitHold: 40000 }); // scaled by TIMING.hold: 200 ms and 800 ms here
+  const srv = await boot({ ALLOW_GUESTS: 'true' });
+  const [a, b] = await Promise.all(['Ann', 'Bob'].map(async (n) => { const x = new Bot(srv, n); await x.login(); return x; }));
+  const tid = (await a.api('/api/tables', { settings: { sb: 5, bb: 10, minBuyIn: 100, maxBuyIn: 5000, decisionTime: 20, showdownTime: 10, approval: false, rabbit: true } })).body.id;
+  const t = srv.app.tables.get(tid);
+  await a.connect(tid); await b.connect(tid);
+  await until(() => a.state && b.state);
+  a.play = () => {}; b.play = () => {};
+  a.send({ t: 'seat', seat: 0, amount: 500 }); b.send({ t: 'seat', seat: 1, amount: 500 });
+  await until(() => a.seat >= 0 && b.seat >= 0);
+  a.send({ t: 'host', a: 'start' });
+  await until(() => a.state.hand && a.state.hand.toAct >= 0, 5000, 'first to act');
+  const hold = TIMING.hold, fold = TIMING.foldHold * hold, rabbit = TIMING.rabbitHold * hold;
+  (a.state.hand.toAct === a.seat ? a : b).send({ t: 'act', a: 'fold' });
+  await until(() => a.state.hand && a.state.hand.phase === 'done' && a.state.hand.canRabbit, 3000, 'folded, rabbit hunt offered');
+  await sleep(fold * 0.6);
+  const hunted = Date.now();
+  a.send({ t: 'rabbit' });
+  await until(() => a.state.hand && a.state.hand.rabbit, 2000, 'rabbit cards shown');
+  assert.equal(a.state.hand.rabbit.length, 5);
+  await sleep(fold * 0.8); // past the point where a plain fold would already have been cleared
+  assert.ok(t.hand && t.hand.rabbit, 'still on the table');
+  await until(() => !t.hand || t.hand.no !== a.state.hand?.no || !t.hand.rabbit, rabbit * 3 + 3000, 'cleared afterwards');
+  assert.ok(Date.now() - hunted >= rabbit * 0.9, 'the cards stayed for the full rabbit time');
+  Object.assign(TIMING, saved);
+  a.ws.terminate(); b.ws.terminate();
   await srv.close();
 });
 

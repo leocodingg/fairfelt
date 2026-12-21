@@ -130,6 +130,17 @@ The app keeps score; it never moves money.
 - Lifetime results are stored in hundredths, so chip tables and dollar tables add up
   (1 chip = 1.00, or 100 chips = $1.00 on a dollars table).
 - A session nobody returns to for 12 hours is closed automatically so chips are never stranded.
+- **Pause.** The Pause button stops the game on the spot, mid-hand included: every clock keeps the time it
+  had left, nobody can act, and Resume carries on from there. Options → Host tools also has "Pause after
+  this hand". If a hand ends and fewer than two players have chips, the table waits for the host to press
+  Resume, so stacks can be topped up or edited without the next hand dealing itself.
+- **Requests.** A seat or chip request shows the amount in an editable box, so the host can change it
+  before approving.
+- **All-in win chances.** When the cards are face up in an all-in, each hand shows its chance of winning,
+  updated card by card (`shared/equity.js`: exact counts from the flop on, a 60,000 run-out sample before
+  it, seeded by the cards so every screen agrees). It is worked out in the browser and only describes the
+  deal. Not shown when two boards are being run.
+- **Rabbit hunt.** The revealed cards stay on the table for four seconds.
 - **Straight to the table.** Opening the site signed in takes you to your most recent table (or opens a
   fresh one) with the invite link on the felt. Stats, head-to-head and your table list live at `/home`
   (the Account button in the table header).

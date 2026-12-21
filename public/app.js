@@ -4,6 +4,8 @@
 
 import { HandProof, auditSeed } from '/shared/verify.js';
 import { chi2Uniform } from '/shared/stats.js';
+import { equity } from '/shared/equity.js';
+import { cardIndex } from '/shared/cards.js';
 
 // ------------------------------------------------------------------ helpers
 
@@ -40,7 +42,7 @@ const App = {
   proof: null, records: new Map(), tally: { hands: 0, cards: 0, bad: 0, mine: 0 }, audit: null,
   dt: 0, pre: null, raiseTo: 0, modalKind: null, after: null, retry: 0,
 };
-const T = { seats: [], N: 0, rot: -1, handNo: 0, sigA: '', sigC: '', boards: [], shown: {} };
+const T = { seats: [], N: 0, rot: -1, handNo: 0, sigA: '', sigC: '', sigR: '', boards: [], shown: {}, eqKey: '', eq: null };
 
 function toast(msg, kind) {
   const t = el('div', { class: 'toast' + (kind ? ' ' + kind : '') }, msg);
@@ -426,7 +428,7 @@ function showTable(id) {
   leaveTable();
   App.tid = id;
   Object.assign(App, { st: null, feed: [], proof: null, records: new Map(), tally: { hands: 0, cards: 0, bad: 0, mine: 0 }, audit: null, pre: null });
-  Object.assign(T, { N: 0, rot: -1, handNo: 0, sigA: '', sigC: '', shown: {} });
+  Object.assign(T, { N: 0, rot: -1, handNo: 0, sigA: '', sigC: '', sigR: '', shown: {}, eqKey: '', eq: null });
   $('#seats').replaceChildren(); $('#feed').replaceChildren(); $('#boards').replaceChildren(); $('#actions').replaceChildren(); $('#seatctl').replaceChildren();
   T.seats = []; T.boards = [];
   connect();
@@ -616,15 +618,15 @@ function ensureSeats(n) {
   wrap.replaceChildren();
   T.seats = [];
   for (let i = 0; i < n; i++) {
-    const hole = el('div', { class: 'hole' }), desc = el('div', { class: 'desc' });
+    const hole = el('div', { class: 'hole' }), desc = el('div', { class: 'desc' }), eq = el('div', { class: 'eq' });
     const name = el('div', { class: 'name' }), stack = el('div', { class: 'stack' }), bar = el('i'), timer = el('div', { class: 'timer' }, bar);
     const banks = el('div', { class: 'banks' }), secs = el('div', { class: 'secs' });
     const tag = el('div', { class: 'tag' }), bet = el('div', { class: 'bet none' });
     const plate = el('button', { class: 'plate', type: 'button', onclick: () => seatClick(i) }, name, stack, timer, banks, secs);
     const sit = el('button', { class: 'sit', type: 'button', onclick: () => seatClick(i) }, 'Sit');
-    const root = el('div', { class: 'seat' }, el('div', { class: 'up' }, desc, hole), plate, tag, bet, el('div', { class: 'dbtn', title: 'Dealer' }, 'D'), sit);
+    const root = el('div', { class: 'seat' }, el('div', { class: 'up' }, desc, hole), plate, eq, tag, bet, el('div', { class: 'dbtn', title: 'Dealer' }, 'D'), sit);
     wrap.append(root);
-    T.seats.push({ root, hole, desc, name, stack, timer, bar, tag, bet, plate, sit, banks, secs, betV: 0 });
+    T.seats.push({ root, hole, desc, eq, name, stack, timer, bar, tag, bet, plate, sit, banks, secs, betV: 0 });
   }
 }
 
@@ -732,11 +734,47 @@ function renderSeats(s) {
     setBet(E, inHand ? d.bet : 0);
 
     const turn = h?.turn;
-    const on = !!turn && turn.seat === i && turn.deadline > 0;
+    const on = !!turn && turn.seat === i && (turn.deadline > 0 || turn.left > 0);
     E.timer.classList.toggle('on', on);
+    if (on && turn.left) { // paused: the clock stands still where it was
+      E.bar.style.transform = `scaleX(${clamp(turn.left / turn.total, 0, 1)})`;
+      E.secs.textContent = Math.ceil(turn.left / 1000) + 's';
+    }
     E.timer.classList.toggle('bank', on && turn.bank);
     cl.toggle('banking', on && turn.bank);
     if (!on) E.secs.textContent = '';
+  });
+  renderEquity(s);
+}
+
+/**
+ * All-in with the cards face up: show each player's chance of winning, and update it card by card.
+ * Worked out in the browser from the cards on screen (see shared/equity.js); it only describes the deal.
+ */
+function renderEquity(s) {
+  const h = s.hand;
+  let key = '', live = [];
+  if (h && h.allIn && h.phase !== 'done' && h.boards.length === 1 && h.boards[0].length < 5) {
+    live = s.seats.map((d, i) => ({ d, i })).filter(({ d }) => d && d.inHand && !d.folded);
+    if (live.length >= 2 && live.every(({ d }) => d.cards && d.cards.length === h.nHole && d.cards.every(Boolean))) {
+      key = [h.no, h.variant, h.boards[0].join(''), ...live.map(({ d, i }) => i + ':' + d.cards.join(''))].join('|');
+    }
+  }
+  if (key !== T.eqKey) {
+    T.eqKey = key; T.eq = null;
+    if (key) {
+      const r = equity(h.variant, live.map(({ d }) => d.cards.map(cardIndex)), h.boards[0].map(cardIndex), [], h.variant === 'plo' ? 2500 : 60000);
+      T.eq = {};
+      live.forEach(({ i }, k) => { T.eq[i] = r.eq[k]; });
+    }
+  }
+  const best = T.eq ? Math.max(...Object.values(T.eq)) : 0;
+  T.seats.forEach((E, i) => {
+    const v = T.eq ? T.eq[i] : undefined;
+    const txt = v === undefined ? '' : (v > 0 && v < 0.005 ? '<1' : v < 1 && v > 0.995 ? '>99' : Math.round(v * 100)) + '%';
+    if (E.eq.textContent !== txt) E.eq.textContent = txt;
+    E.eq.classList.toggle('lead', v !== undefined && v === best && v > 0);
+    E.eq.classList.toggle('dead', v === 0);
   });
 }
 
@@ -789,19 +827,31 @@ function renderMid(s) {
   if (!t.running || t.paused) {
     if (s.me.host) {
       n.append(el('button', { class: 'btn big', type: 'button', disabled: ready < 2, onclick: () => send({ t: 'host', a: t.paused ? 'resume' : 'start' }) }, t.paused ? 'Resume game' : 'Start game'));
-      if (ready < 2) n.append(el('div', { class: 'sub' }, s.me.seat < 0 ? 'Pick a seat, then send this link to your friends. The game needs two players with chips.' : 'Waiting for a second player with chips. Send this link to your friends.'), inviteBox());
-    } else n.append(el('div', { class: 'sub' }, t.paused ? 'The host paused the game.' : s.me.seat < 0 ? 'Pick an open seat to join.' : 'Waiting for the host to start the game.'));
+      if (t.paused && t.short) n.append(el('div', { class: 'sub' }, ready < 2 ? 'Someone is out of chips. Add chips or edit stacks (click a player), then resume.' : 'Everyone has chips. Resume when you are ready.'));
+      else if (ready < 2) n.append(el('div', { class: 'sub' }, s.me.seat < 0 ? 'Pick a seat, then send this link to your friends. The game needs two players with chips.' : 'Waiting for a second player with chips. Send this link to your friends.'), inviteBox());
+    } else n.append(el('div', { class: 'sub' }, t.paused ? (t.short ? 'Waiting for the host to resume the game.' : 'The host paused the game.') : s.me.seat < 0 ? 'Pick an open seat to join.' : 'Waiting for the host to start the game.'));
   } else if (ready < 2) n.append(el('div', { class: 'sub' }, 'Waiting for another player with chips…'));
 }
 
 function renderReqs(s) {
   const box = $('#reqs');
+  const frozen = s.table.paused && !!s.hand && s.hand.phase !== 'done'; // paused in the middle of a hand
+  const sig = JSON.stringify([s.reqs, s.table.modeVote, s.me.req, s.me.uid, s.me.host, frozen, s.cfg.cents, s.seats.map((x) => x && x.uid)]);
+  if (sig === T.sigR) return; // unchanged: keep whatever the host is typing
+  T.sigR = sig;
   box.replaceChildren();
+  if (frozen) {
+    box.append(el('div', { class: 'req hold' }, el('span', {}, el('b', {}, 'Paused.'), ' The clock is stopped and nobody can act.'), el('span', { class: 'sp' }),
+      s.me.host ? el('button', { class: 'btn sm', type: 'button', id: 'resumeMid', onclick: () => send({ t: 'host', a: 'resume' }) }, 'Resume game') : el('span', { class: 'wait' }, 'Waiting for the host')));
+  }
   for (const r of s.reqs) {
+    const amt = el('input', { class: 'amt', type: 'text', inputmode: 'decimal', value: fromUnits(r.amount), 'aria-label': `Chips for ${r.name}`, title: 'Change the amount before you approve' });
+    const approve = () => { const v = toUnits(amt.value); if (!(v > 0)) return toast('Enter a chip amount.', 'bad'); send({ t: 'host', a: 'approve', uid: r.uid, amount: v }); };
+    amt.addEventListener('keydown', (e) => { if (e.key === 'Enter') approve(); e.stopPropagation(); });
     box.append(el('div', { class: 'req' },
-      el('span', {}, el('b', {}, r.name), r.kind === 'seat' ? ` wants seat ${r.seat + 1} with ${fmtChips(r.amount)}` : ` wants ${fmtChips(r.amount)} more`),
+      el('span', {}, el('b', {}, r.name), r.kind === 'seat' ? ` wants seat ${r.seat + 1} with` : ' wants to add'), amt,
       el('span', { class: 'sp' }),
-      el('button', { class: 'btn sm', type: 'button', onclick: () => send({ t: 'host', a: 'approve', uid: r.uid }) }, 'Approve'),
+      el('button', { class: 'btn sm', type: 'button', onclick: approve }, 'Approve'),
       el('button', { class: 'btn sm ghost', type: 'button', onclick: () => send({ t: 'host', a: 'deny', uid: r.uid }) }, 'Deny')));
   }
   const mv = s.table.modeVote;
@@ -864,7 +914,7 @@ function renderHud(s) {
   }
 
   let mode = 'idle';
-  if (h && mine?.inHand) {
+  if (h && mine?.inHand && !(s.table.paused && h.phase !== 'done')) {
     if (h.phase === 'done') mode = 'post';
     else if (my && my.toCall !== undefined && h.toAct === me) mode = 'act';
     else if (!mine.folded && !mine.allIn && h.toAct >= 0 && h.phase !== 'runout') mode = 'pre'; // only while someone else is thinking
@@ -1304,7 +1354,7 @@ function optionsModal(tab = 'game') {
     body.push(
       el('form', { class: 'row2', style: 'align-items:end', onsubmit: (e) => { e.preventDefault(); h('rename', { name: name.value }); } }, field('Table name', name, 'tableName'), el('button', { class: 'btn ghost', type: 'submit' }, 'Rename')),
       el('div', { class: 'foot', style: 'justify-content:flex-start' },
-        s.table.running && !s.table.paused ? el('button', { class: 'btn ghost', type: 'button', onclick: () => h('pause') }, 'Pause after this hand') : el('button', { class: 'btn ghost', type: 'button', onclick: () => h(s.table.paused ? 'resume' : 'start') }, s.table.paused ? 'Resume game' : 'Start game'),
+        s.table.running && !s.table.paused ? el('button', { class: 'btn ghost', type: 'button', onclick: () => { send({ t: 'host', a: 'pause', after: true }); closeModal(); } }, 'Pause after this hand') : el('button', { class: 'btn ghost', type: 'button', onclick: () => h(s.table.paused ? 'resume' : 'start') }, s.table.paused ? 'Resume game' : 'Start game'),
         el('button', { class: 'btn ghost', type: 'button', onclick: () => h('bomb') }, s.table.bombNext ? 'Cancel the bomb pot' : 'Make the next hand a bomb pot'),
         el('button', { class: 'btn danger', type: 'button', onclick: endSessionModal }, 'End session…'),
         el('button', { class: 'btn danger', type: 'button', id: 'delTable', onclick: () => deleteTable({ id: App.tid, name: s.table.name, seated: s.seats.filter(Boolean).length }, true, () => go('/home')) }, 'Delete table…')),

@@ -379,3 +379,15 @@ a.tbtn { text-decoration: none; display: inline-flex; align-items: center; }
 .tbtn.acct { gap: 7px; padding-left: 6px; }
 .tbtn.acct .avatar { width: 22px; height: 22px; font-size: 11px; }
 @media (max-width: 760px) { .tbtn.acct { padding: 0 5px; } .tbtn.acct .lbl { display: none; } }
+/* chance of winning during an all-in: a pill on the top edge of the name plate, over the blank foot of the cards */
+.eq { position: absolute; left: 50%; top: -20px; transform: translateX(-50%); z-index: 4; pointer-events: none; font: 800 15px/1 var(--f-num); font-variant-numeric: tabular-nums; padding: 4px 9px; border-radius: 999px; background: #0d0b12; border: 1px solid rgba(255,255,255,.3); color: #fff; box-shadow: 0 3px 10px rgba(0,0,0,.5); }
+.eq:empty { display: none; }
+.eq.lead { color: #111; background: var(--brass); border-color: var(--brass); }
+.eq.dead { color: var(--mute); }
+/* host can change the amount on a seat or chip request */
+.req .amt { width: 84px; margin-left: 6px; padding: 4px 8px; font: 700 14px var(--f-num); text-align: right; }
+/* paused in the middle of a hand */
+.req.hold { border-color: var(--brass); }
+.req.hold .wait { color: var(--mute); font-size: 13px; }
+/* the pot already counts the bets while the all-in players choose: keep the prompt clear of chips */
+.felt-wrap.voting .bet { visibility: hidden; }

@@ -32,7 +32,7 @@ export const DEFAULTS = {
 };
 
 /** Pauses that exist only so people can follow the action. Tests shrink them. */
-export const TIMING = { street: 700, runout: 1500, seedWait: 1500, vote: 12000, modeVote: 30000, foldHold: 2200, autoAct: 500, hold: 1 };
+export const TIMING = { street: 700, runout: 1500, seedWait: 1500, vote: 12000, modeVote: 30000, foldHold: 2200, rabbitHold: 4000, autoAct: 500, hold: 1 };
 
 const int = (v, lo, hi, dflt) => {
   v = Math.floor(Number(v));
@@ -217,7 +217,7 @@ export class Table {
         boards: h.boards.map((b) => b.map(cardStr)), shared: h.shared, rit: h.rit, bomb: h.bomb, allIn: h.allInRunout,
         pot: h.potTotal(), pots: done ? h.pots : null, cur: h.cur,
         toAct: h.stage === 'betting' ? h.p[h.toAct].seat : -1,
-        turn: this.turn && { seat: this.turn.seat, deadline: this.turn.deadline, total: this.turn.total, bank: this.turn.bank },
+        turn: this.turn && { seat: this.turn.seat, deadline: this.turn.deadline, total: this.turn.total, bank: this.turn.bank, left: this.turn.left || 0 },
         order: h.p.map((p) => p.seat), nHole: h.nHole,
         vote: this.vote, res: done ? h.result : null,
         rabbit: h.rabbit ? h.rabbit.map(cardStr) : null, canRabbit: S.rabbit && h.canRabbit(),
@@ -231,7 +231,7 @@ export class Table {
     });
     return {
       seats, hand, ledger,
-      table: { id: this.id, name: this.name, owner: this.ownerUid, running: this.running, paused: this.paused, handNo: this.handNo, bombNext: this.bombNext, ending: !!this.endAfter, session: !!this.sessionId, shuffling: !!this.pending, ranked: this.ranked, rankedNext: this.rankedNext, modeVote: this.modeVote },
+      table: { id: this.id, name: this.name, owner: this.ownerUid, running: this.running, paused: this.paused, short: !!this.shortPause, handNo: this.handNo, bombNext: this.bombNext, ending: !!this.endAfter, session: !!this.sessionId, shuffling: !!this.pending, ranked: this.ranked, rankedNext: this.rankedNext, modeVote: this.modeVote },
     };
   }
 
@@ -459,7 +459,7 @@ export class Table {
     if (this.inHand(si)) {
       s.leaving = true;
       const h = this.hand;
-      if (h && h.stage === 'betting' && h.p[h.toAct].seat === si) { clearTimeout(this.t.act); return this.autoAct(false); }
+      if (h && h.stage === 'betting' && h.p[h.toAct].seat === si && !this.paused) { clearTimeout(this.t.act); return this.autoAct(false); }
       return this.broadcast();
     }
     this.standUp(si);
@@ -502,6 +502,9 @@ export class Table {
     const h = this.hand;
     if (!this.settings.rabbit || !h || !h.p.some((p) => p.uid === c.uid) || !h.doRabbit()) return;
     this.say(`${c.user.name} rabbit hunts: ${pretty(h.rabbit)}`);
+    // keep the table as it is long enough to read the cards that would have come
+    clearTimeout(this.t.next);
+    this.t.next = setTimeout(() => this.cleanup(), TIMING.rabbitHold * TIMING.hold);
     this.broadcast();
   }
 
@@ -511,17 +514,25 @@ export class Table {
     switch (m.a) {
       case 'start':
         if (this.eligible().length < 2) return c.err('You need at least two players with chips to start.');
-        this.running = true; this.paused = false;
+        this.running = true; this.paused = false; this.shortPause = false;
         this.say('The host started the game', 'sys');
         this.broadcast();
         return void this.maybeStart();
       case 'pause':
-        this.paused = true;
-        this.say(this.hand ? 'The game will pause after this hand' : 'The game is paused', 'sys');
+        if (this.paused && !this.shortPause) return;
+        if (m.after && this.hand && this.hand.stage !== 'done') { // let this hand finish first
+          this.pauseAfter = true;
+          this.say('The game will pause after this hand', 'sys');
+          return this.broadcast();
+        }
+        this.paused = true; this.shortPause = false;
+        this.freeze();
+        this.say('The host paused the game', 'sys');
         return this.broadcast();
       case 'resume':
-        this.paused = false; this.running = true;
+        this.paused = false; this.running = true; this.shortPause = false; this.pauseAfter = false;
         this.say('The game resumes', 'sys');
+        if (this.hand && this.hand.stage !== 'done') return this.thaw();
         this.broadcast();
         return void this.maybeStart();
       case 'approve': {
@@ -716,6 +727,31 @@ export class Table {
     }
   }
 
+  /** Pause in the middle of a hand: stop every clock where it is. Nothing moves until the host resumes. */
+  freeze() {
+    const h = this.hand, now = Date.now();
+    if (!h || h.stage === 'done') return;
+    clearTimeout(this.t.act); clearTimeout(this.t.step); clearTimeout(this.t.vote);
+    if (this.turn && this.turn.deadline) { this.turn.left = Math.max(1000, this.turn.deadline - now); this.turn.deadline = 0; }
+    if (this.vote && this.vote.deadline) { this.vote.left = Math.max(1000, this.vote.deadline - now); this.vote.deadline = 0; }
+  }
+  /** Resume: every clock carries on with the time it had left. */
+  thaw() {
+    const h = this.hand, now = Date.now();
+    this.lastMove = now;
+    const tn = this.turn, v = this.vote;
+    if (h.stage === 'betting' && tn && tn.left && !this.seats[tn.seat]?.leaving) {
+      tn.deadline = now + tn.left; delete tn.left;
+      this.t.act = setTimeout(() => this.clockExpired(), tn.deadline - now + 300);
+      return this.broadcast();
+    }
+    if (v && v.left) {
+      v.deadline = now + v.left; this.t.vote = setTimeout(() => this.endVote(false), v.left); delete v.left;
+      return this.broadcast();
+    }
+    this.drive();
+  }
+
   drive() {
     const h = this.hand;
     if (!h) return;
@@ -723,6 +759,10 @@ export class Table {
     clearTimeout(this.t.act);
     clearTimeout(this.t.step);
     if (h.stage === 'done') return this.finishHand();
+    if (this.paused) { // frozen: the next clock starts when the host resumes
+      this.turn = h.stage === 'betting' ? { seat: h.p[h.toAct].seat, deadline: 0, total: 0, bank: false } : null;
+      return this.broadcast();
+    }
     if (h.stage === 'betting') { this.armClock(); return this.broadcast(); }
     this.turn = null;
     if (h.awaitRit) return this.startVote();
@@ -742,7 +782,7 @@ export class Table {
 
   clockExpired() {
     const h = this.hand;
-    if (!h || h.stage !== 'betting') return;
+    if (!h || h.stage !== 'betting' || this.paused) return;
     const p = h.p[h.toAct], seat = this.seats[p.seat];
     if (seat && seat.banks > 0) {
       // Out of time: spend one time bank for a fixed extension. They chain until the player runs out.
@@ -762,7 +802,7 @@ export class Table {
 
   autoAct(timedOut) {
     const h = this.hand;
-    if (!h || h.stage !== 'betting') return;
+    if (!h || h.stage !== 'betting' || this.paused) return;
     const si = h.p[h.toAct].seat;
     if (timedOut) this.say(`${this.nameAt(si)} ran out of time`, 'sys');
     this.applyAct(si, h.legal(h.toAct).canCheck ? 'check' : 'fold', 0, false);
@@ -771,6 +811,7 @@ export class Table {
   onAct(c, m) {
     const h = this.hand, si = this.seatOf(c.uid);
     if (!h || h.stage !== 'betting' || si < 0 || h.p[h.toAct].seat !== si || h.p[h.toAct].uid !== c.uid) return c.err('It is not your turn.');
+    if (this.paused) return c.err('The game is paused.');
     const r = this.applyAct(si, String(m.a), m.v, true);
     if (r.err) c.err(r.err);
   }
@@ -792,11 +833,12 @@ export class Table {
     for (const p of h.p) if (!p.folded) v[p.seat] = null;
     this.vote = { deadline: Date.now() + TIMING.vote, total: TIMING.vote, v };
     this.broadcast();
+    if (this.paused) return this.freeze();
     this.t.vote = setTimeout(() => this.endVote(false), TIMING.vote);
   }
   onRit(c, m) {
     const si = this.seatOf(c.uid);
-    if (!this.vote || !(si in this.vote.v)) return;
+    if (!this.vote || !(si in this.vote.v) || this.paused) return;
     this.vote.v[si] = !!m.yes;
     if (!m.yes) return this.endVote(false);
     if (Object.values(this.vote.v).every((x) => x === true)) return this.endVote(true);
@@ -880,6 +922,13 @@ export class Table {
       if (s.sitOutNext) { s.sittingOut = true; s.sitOutNext = false; }
     }
     if (this.endAfter) { const a = this.endAfter; this.endAfter = null; return this.endSession(a.audit); }
+    if (this.pauseAfter) { this.pauseAfter = false; this.paused = true; this.shortPause = false; this.say('The game is paused', 'sys'); }
+    // Someone busted and the next hand cannot be dealt: wait for the host instead of dealing the moment
+    // chips arrive, so stacks can be topped up or edited in peace.
+    if (this.running && !this.paused && this.eligible().length < 2) {
+      this.paused = true; this.shortPause = true;
+      this.say('Not enough players with chips for another hand. The host resumes the game when everyone is ready.', 'sys');
+    }
     this.persist();
     this.broadcast();
     this.maybeStart();
@@ -929,7 +978,7 @@ export class Table {
     const S = this.settings, now = Date.now();
     // A hand with a running clock that has not moved for far longer than any decision can take
     // means something went wrong. Cancel it: stacks only change when a hand finishes, so every bet is back.
-    const stalled = this.hand && this.hand.stage !== 'done' && S.decisionTime > 0 && now - (this.lastMove || now) > (S.decisionTime + S.timeBank * S.timeBanks + 90) * 1000;
+    const stalled = this.hand && this.hand.stage !== 'done' && !this.paused && S.decisionTime > 0 && now - (this.lastMove || now) > (S.decisionTime + S.timeBank * S.timeBanks + 90) * 1000;
     const stuckShuffle = this.pending && now - (this.lastMove || now) > 30000;
     if (stalled || stuckShuffle) {
       this.say('That hand stalled and was cancelled. All bets were returned.', 'sys');
